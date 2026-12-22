@@ -1,0 +1,18 @@
+{
+  "bridgeFile": "",
+  "exitCommand": "停",
+  "asrPort": 52000,
+  "speechExe": "",
+  "pythonPath": "",
+  "language": "zh",
+  "personaFile": "prompt.md",
+  "silenceMs": 2000,
+  "minSpeechMs": 300,
+  "vadThreshold": 0.01,
+  "filterProvider": "basalt",
+  "filterModel": "Qwen4-35B-A3B",
+  "filterPromptFile": "filter-prompt.md",
+  "filterMaxTokens": 300,
+  "filterTimeoutMs": 6000,
+  "voicePromptFile": "voice-prompt.md"
+}
