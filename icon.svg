@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- 鲸鱼身体 -->
+  <ellipse cx="32" cy="38" rx="20" ry="14" fill="#5B8DEF"/>
+  <!-- 鲸鱼尾巴 -->
+  <path d="M 12 38 Q 8 30 12 24 Q 16 30 12 38" fill="#5B8DEF"/>
+  <!-- 鲸鱼喷气孔 -->
+  <circle cx="32" cy="24" r="2" fill="#4A7BC8"/>
+  <!-- 鲸鱼眼睛 -->
+  <circle cx="38" cy="34" r="2" fill="#FFFFFF"/>
+  <!-- 说话气泡 -->
+  <path d="M 44 20 Q 56 20 56 28 Q 56 36 44 36 L 40 40 L 40 36 Q 36 36 36 28 Q 36 20 44 20" fill="#FFFFFF" stroke="#5B8DEF" stroke-width="1.5"/>
+  <!-- 气泡里的文字线 -->
+  <line x1="42" y1="26" x2="50" y2="26" stroke="#5B8DEF" stroke-width="1.5" stroke-linecap="round"/>
+  <line x1="42" y1="30" x2="48" y2="30" stroke="#5B8DEF" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

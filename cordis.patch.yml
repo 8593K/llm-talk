@@ -1,0 +1,4 @@
+- insert:
+    - id: llm-talk
+      name: '@local/llm-talk'
+      config: {}

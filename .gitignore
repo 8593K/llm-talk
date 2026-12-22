@@ -1,0 +1,27 @@
+# Python 虚拟环境（setup.ps1 会建，不入库）
+.venv/
+
+# HuggingFace 模型缓存（首次跑 speech 自动下载，不入库）
+.cache/
+
+# 日志
+*.log
+voice_logs/
+
+# Python 编译产物
+__pycache__/
+*.pyc
+*.pyo
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 私人配置（每台机器自己写，不入库）
+config.json
+config.local.json
+*.local.json
+.env
+.env.local

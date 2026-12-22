@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LLM Talk",
+    "description": "Continuous voice mode: audio capture → VAD → STT → LLM → TTS → playback, with barge-in interruption"
+  }
+}

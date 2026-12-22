@@ -1,0 +1,579 @@
+"""
+llm-talk 语音交互循环
+12-21 策略反转：脚本只管 收音→VAD→STT，转写经桥发去家会话，
+家会话收话用 speak_generation 回复用户。脚本不调 LLM、不做 TTS。
+12-22 STT 换 speech.cpp qwen3-asr-0.6b：HTTP 调服务转写，本地不再养模型。
+
+结构（12-21 重构，三层）：
+  1. 运行环境：监控窗 / UTF-8 / 落盘日志
+  2. 配置：env 变量 + 常量（桥 / 退出指令 / 音频 / VAD）
+  3. 纯函数层：无状态逻辑（退出判定 / 发桥）
+     —— 修 bug 只看单个函数，扩展只加函数，不动管线
+  4. VoiceLoop 类：持状态 + 编排管线（收音 / STT / 发桥 / 主循环）
+"""
+import asyncio
+import io
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+# ══════════════════════════════════════════════════════════════
+# 1. 运行环境：监控窗 / UTF-8 / 落盘日志
+# ══════════════════════════════════════════════════════════════
+
+# ── GUI 监控窗：tkinter 窗口 + 录音按钮（按了才录，再按停）──
+import tkinter as tk
+from tkinter import messagebox
+
+# ── 不显示黑框，只留录音小窗口（tkinter GUI）。
+#    日志全部走落盘 voice_loop.log，print 不再依赖控制台。
+#    进程没控制台时（DSH GUI 启动）print 写不进控制台，静默跳过即可。 ──
+
+# ── 强制 UTF-8 编码（避免 gbk 编码错误）──
+if sys.stdout is not None and getattr(sys.stdout, 'encoding', None) and sys.stdout.encoding.lower() != 'utf-8':
+    sys.stdout.reconfigure(encoding='utf-8')
+if sys.stderr is not None and getattr(sys.stderr, 'encoding', None) and sys.stderr.encoding.lower() != 'utf-8':
+    sys.stderr.reconfigure(encoding='utf-8')
+
+# ── 落盘日志：所有 print 同时写文件，进程秒退也能看到死因 ──
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'voice_loop.log')
+_log_file = open(LOG_PATH, 'a', encoding='utf-8')
+
+
+def log(msg, console=True):
+    """所有日志都落盘 voice_loop.log；console=True 时额外 print（黑框已关，
+    print 只是备用，不依赖控制台存在）。不显示黑框。"""
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    if console:
+        try:
+            print(line)
+        except Exception:
+            pass  # 没控制台时 print 炸了也不影响落盘
+    _log_file.write(line + '\n')
+    _log_file.flush()
+
+
+# 把 stdout/stderr 的异常也兜住
+def excepthook(exc_type, exc_value, exc_tb):
+    log(f"未捕获异常:\n{''.join(traceback.format_exception(exc_type, exc_value, exc_tb))}")
+    _log_file.close()
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = excepthook
+log(f"=== voice_loop.py 启动 pid={os.getpid()} ===")
+
+import numpy as np
+import sounddevice as sd
+import httpx
+import wave
+
+# ══════════════════════════════════════════════════════════════
+# 2. 配置：env 变量 + 常量
+# ══════════════════════════════════════════════════════════════
+
+# ── 配置外置：从 config.json 读默认值，环境变量覆盖（12-22 方案 A：配置外置）──
+import json as _json_cfg
+
+def _load_config():
+    """读插件根目录的 config.json，留空字段用默认值。"""
+    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config.json')
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            return _json_cfg.load(f)
+    except Exception:
+        # config.json 不存在时用内置默认（保证脚本还能跑）
+        return {
+            'bridgeFile': '',
+            'exitCommand': '停',
+            'asrPort': 52000,
+            'speechExe': '',
+        }
+
+_cfg = _load_config()
+
+# ── 桥（index.js 传过来）：STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回 ──
+# 留空 = 用 DSH_HOME/worlds 下的默认桥（相对路径，不写死绝对路径）
+BRIDGE_FILE = os.getenv('LT_BRIDGE_FILE') or _cfg.get('bridgeFile') or os.path.join(
+    os.getenv('DSH_HOME', os.path.join(os.path.expanduser('~'), '.dsh')),
+    'worlds', 'default', 'bridge.json'
+)
+
+# ── 当前会话 id（index.js 传过来）：转写发去这个会话，不是家会话 ──
+SESSION_ID = os.getenv('LT_SESSION_ID') or ''
+
+# ── 行为 ──
+EXIT_COMMAND = os.getenv('LT_EXIT_COMMAND') or _cfg.get('exitCommand', '停')
+
+# ── 语言（设置页 Language 选项，小窗和设置页面跟着切）──
+# 留空 = 中文
+LANGUAGE = (os.getenv('LT_LANGUAGE') or _cfg.get('language') or 'zh').lower()
+if LANGUAGE not in ('zh', 'en'):
+    LANGUAGE = 'zh'
+
+# 小窗 GUI 文本：按语言切换
+GUI_TEXT = {
+    'zh': {
+        'title': 'LLM Talk · 语音监控',
+        'status': 'F9 切录音，F10 退出',
+        'start': '开始录音',
+        'stop': '停止录音',
+        'exit': '退出',
+        'recording': '正在录音...',
+        'paused': '录音已暂停',
+        'asr_starting': '正在拉起 ASR 服务...',
+    },
+    'en': {
+        'title': 'LLM Talk · Voice Monitor',
+        'status': 'F9 to record, F10 to exit',
+        'start': 'Start Recording',
+        'stop': 'Stop Recording',
+        'exit': 'Exit',
+        'recording': 'Recording...',
+        'paused': 'Recording paused',
+        'asr_starting': 'Starting ASR service...',
+    },
+}[LANGUAGE]
+
+# ── 音频 / VAD ──
+SAMPLE_RATE = 16000
+CHANNELS = 1
+VAD_THRESHOLD = 0.01
+# 12-22 治刷屏：每块 0.1s（blocksize=1600），静音满 2s 才截句，
+# 且句子里至少 0.3s 人声才触发——不然换个气就截一句，桥被刷屏
+SILENCE_BLOCKS = 20
+MIN_SPEECH_BLOCKS = 3
+
+# ── STT：speech.cpp qwen3-asr 服务（speech serve qwen3-asr-0.6b --port 52000）──
+# language auto = 让模型自己认语言；prompt = 喂给模型的名字/术语，转写时按它写
+ASR_PORT = int(os.getenv('LT_ASR_PORT') or _cfg.get('asrPort', 52000))
+ASR_URL = os.getenv('LT_ASR_URL', f'http://127.0.0.1:{ASR_PORT}/v1/audio/transcriptions')
+ASR_LANGUAGE = os.getenv('LT_ASR_LANGUAGE', 'auto')
+ASR_PROMPT = os.getenv('LT_ASR_PROMPT', '语音助手')
+
+# ── ASR 服务生命周期（启动探测拉起，退出关掉）──
+# speechExe 留空 = 用默认路径（相对 DSH_HOME 或系统路径）
+SPEECH_EXE = os.getenv('LT_SPEECH_EXE') or _cfg.get('speechExe') or os.path.join(
+    os.getenv('LOCALAPPDATA', os.path.expanduser('~')),
+    'Programs', 'speech.cpp', 'current', 'speech.exe'
+)
+
+# ── 声线路由保留：家会话回话时若要声线标签，这里扩展 ──
+VOICE_TAG_RE = re.compile(r"<voice:([a-zA-Z0-9_\u4e00-\u9fa5]+)>")
+
+log(f"桥配置: {BRIDGE_FILE} exit={EXIT_COMMAND}")
+log(f"STT 配置: {ASR_URL} language={ASR_LANGUAGE} prompt={ASR_PROMPT}")
+
+# ══════════════════════════════════════════════════════════════
+# 3. 纯函数层：无状态逻辑，修 bug 只看单个函数
+# ══════════════════════════════════════════════════════════════
+
+
+def is_exit_command(text):
+    """退出指令判定：去掉标点和空格后，等于/开头/结尾是退出指令都算。
+    "停""停。""停一下""好，停。"都退出；"暂停一下""它停在第三集"不会误触。"""
+    normalized = re.sub(r'[\s。，、！？；：,.!?;:～~…·]+', '', text or '')
+    cmd = EXIT_COMMAND.strip()
+    return bool(normalized) and (
+        normalized == cmd or normalized.startswith(cmd) or normalized.endswith(cmd)
+    )
+
+
+def send_to_home(text):
+    """STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回复用户。
+    每次读 bridge.json 拿最新 origin/sayPath/token（token 重载会变）；发失败只记日志，不拦语音环。
+    12-23 修：桥的 sayPath 是固定路由（/dsh-world/worlds/<名>/bridge/say），
+    不能拼 /say/{sessionId}——会话 id 放 body 的 sessionId 字段，桥自己认。"""
+    import json as _json
+    try:
+        with open(BRIDGE_FILE, 'r', encoding='utf-8') as f:
+            info = _json.load(f)
+        say_path = info['sayPath']
+        body = {'text': text}
+        if SESSION_ID:
+            body['sessionId'] = SESSION_ID  # 桥 say 支持指定会话；不认时忽略、落家会话
+        r = httpx.post(
+            info['origin'] + say_path,
+            headers={
+                'Content-Type': 'application/json',
+                'x-dsh-world-token': info['token'],
+            },
+            json=body,
+            timeout=5,
+        )
+        log(f"[llm-talk] 发去当前会话({SESSION_ID or 'home'}): {r.status_code} {text[:30]}", console=False)
+    except Exception as e:
+        log(f"[llm-talk] 发当前会话失败（不影响语音）: {e}")
+
+
+# ── ASR 服务生命周期辅助（启动探测拉起，退出关掉）──
+def _asr_alive():
+    """探 ASR 活没活：HTTP GET /v1/models，200 算活（speech.cpp 就绪才绑端口）。"""
+    try:
+        r = httpx.get(f"http://127.0.0.1:{ASR_PORT}/v1/models", timeout=2)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _launch_asr():
+    """拉起 speech serve qwen3-asr-0.6b --port 52000，不弹额外黑窗，返回 Popen 句柄。"""
+    return subprocess.Popen(
+        [SPEECH_EXE, "serve", "qwen3-asr-0.6b", "--port", str(ASR_PORT)],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# 4. VoiceLoop：持状态 + 编排管线
+# ══════════════════════════════════════════════════════════════
+
+
+class VoiceLoop:
+    """连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回复用户）
+    12-22 加 GUI 按钮控制录音：按了才开始录，再按停"""
+
+    def __init__(self):
+        # STT 走 speech.cpp qwen3-asr 服务（HTTP），本地不养模型
+        self.audio_queue = queue.Queue()
+        # 后台转写状态
+        self._transcription_done = True
+        self._exit_signal = False
+        # 录音状态：True=正在录，False=暂停
+        self._recording = False
+        # GUI 窗口和按钮（在 setup_gui 里创建）
+        self._root = None
+        self._record_btn = None
+        # 我们拉起的 ASR 进程（None = 本来就在跑，不管它生命周期）
+        self._asr_proc = None
+        # 转写缓冲状态（提到实例上，暂停时 flush 也读得到）
+        self.audio_buffer = []
+        self.silence_count = 0
+        self.speech_blocks = 0
+        # 全局热键事件队列（热键线程 put，主循环 get，12-22 修跨线程炸）
+        self._hotkey_queue = queue.Queue()
+
+    # ── GUI 设置：tkinter 窗口 + 录音按钮 ──
+    def setup_gui(self):
+        """创建 GUI 窗口，带录音按钮（按了开始录，再按停）"""
+        self._root = tk.Tk()
+        self._root.title(GUI_TEXT['title'])
+        self._root.geometry("300x150")
+        self._root.resizable(False, False)
+        # 点 X 关小窗口也要走退出流程（设退出信号→主循环 break→关 ASR），
+        # 否则窗口销毁了主循环还在跑，进程吊着不退出
+        self._root.protocol("WM_DELETE_WINDOW", self.exit_app)
+
+        # 状态标签
+        self._status_label = tk.Label(self._root, text=GUI_TEXT['status'], font=("Arial", 12))
+        self._status_label.pack(pady=10)
+
+        # 录音按钮
+        self._record_btn = tk.Button(
+            self._root,
+            text=GUI_TEXT['start'],
+            font=("Arial", 14),
+            bg="#4CAF50",
+            fg="white",
+            command=self.toggle_recording
+        )
+        self._record_btn.pack(pady=10)
+
+        # 退出按钮
+        tk.Button(
+            self._root,
+            text=GUI_TEXT['exit'],
+            font=("Arial", 10),
+            command=self.exit_app
+        ).pack(pady=5)
+
+        # 键盘快捷键：F9 切录音，F10 退出
+        # 改成全局按钮——窗口不在前台也能按。
+        # tkinter bind 只在窗口有焦点时生效，所以快捷键走全局热键线程（见 _hotkey_thread），
+        # 这里不再 bind，避免窗口有焦点时双触发。
+        self._start_hotkey_thread()
+
+    # ── 全局热键：F9 切录音 / F10 退出，窗口不在前台也生效 ──
+    def _start_hotkey_thread(self):
+        """用 pynput 监听全局按键，命中后塞进线程安全的队列，由主循环取出来在主
+        线程执行——tkinter 的 after() 不是线程安全的，主循环又是 asyncio 轮询没跑
+        mainloop，直接 from 热键线程调会炸（RuntimeError: main thread is not in
+        main loop，12-22 截图抓到的）。
+        12-22 换方案：GetAsyncKeyState 轮询检测不到按键（raw=0），RegisterHotKey
+        也不稳，改用 pynput.keyboard.Listener（跨平台稳）。
+        防抖：长按时 on_press 会连发，加 0.5s 时间戳去重。"""
+        from pynput import keyboard
+
+        last_trigger = {'f9': 0.0, 'f10': 0.0}
+        DEBOUNCE = 0.5  # 防抖间隔（秒）：长按连发时 0.5s 内只算一次
+
+        def on_press(key):
+            try:
+                now = time.time()
+                if key == keyboard.Key.f9:
+                    if now - last_trigger['f9'] > DEBOUNCE:
+                        last_trigger['f9'] = now
+                        log("[llm-talk] 热键线程检测到 F9 按下（pynput）", console=False)
+                        self._hotkey_queue.put('toggle')
+                elif key == keyboard.Key.f10:
+                    if now - last_trigger['f10'] > DEBOUNCE:
+                        last_trigger['f10'] = now
+                        log("[llm-talk] 热键线程检测到 F10 按下（pynput）", console=False)
+                        self._hotkey_queue.put('exit')
+            except Exception as e:
+                # 回调炸了不能静默：落盘日志记死因，监听不受影响
+                log(f"[llm-talk] 热键回调异常: {e}")
+
+        def start_listener():
+            try:
+                log("[llm-talk] 热键线程已启动：pynput Listener 监听全局按键", console=False)
+                with keyboard.Listener(on_press=on_press) as listener:
+                    listener.join()
+            except Exception as e:
+                # 线程炸了不能静默：落盘日志记死因，主循环不受影响
+                log(f"[llm-talk] 热键线程异常退出: {e}")
+
+        t = threading.Thread(target=start_listener, daemon=True, name="llm-talk-hotkey")
+        t.start()
+        log("[llm-talk] 全局热键已启用：F9 切录音，F10 退出（窗口不在前台也生效）")
+
+    def exit_app(self):
+        """退出应用：设置退出信号，让主循环 break"""
+        self._exit_signal = True
+        log("[llm-talk] 用户点击退出按钮")
+
+    def toggle_recording(self):
+        """切换录音状态"""
+        self._recording = not self._recording
+        if self._recording:
+            self._record_btn.config(text=GUI_TEXT['stop'], bg="#f44336")
+            self._status_label.config(text=GUI_TEXT['recording'])
+            log("[llm-talk] 开始录音")
+        else:
+            self._record_btn.config(text=GUI_TEXT['start'], bg="#4CAF50")
+            self._status_label.config(text=GUI_TEXT['paused'])
+            log("[llm-talk] 录音已暂停")
+            # flush 交给主循环 else 分支做（先把队列尾块收进缓冲再发，见 run()）
+
+    def _trigger_transcription(self, force=False):
+        """缓冲里有够多的人声就截一句去转写发桥。force=True 用于暂停时 flush
+        （录完马上停，不等静音满 2 秒也要发）。返回是否触发了转写。"""
+        if (self.audio_buffer and self.speech_blocks >= MIN_SPEECH_BLOCKS
+                and self._transcription_done
+                and (force or self.silence_count >= SILENCE_BLOCKS)):
+            segments = self.audio_buffer.copy()
+            log(f"[llm-talk] 触发转写：{len(segments)} 块，silence_count={self.silence_count}", console=False)
+            self.audio_buffer = []
+            self.silence_count = 0
+            self.speech_blocks = 0
+            self._transcription_done = False
+            asyncio.create_task(self._transcribe_and_send(segments))
+            return True
+        return False
+
+    # ── ASR 服务生命周期（启动探测拉起，退出关掉）──
+    async def ensure_asr(self):
+        """启动前探 52000：没活就自动拉起 speech serve，等到能服务为止。
+        返回我们拉起的 Popen 句柄（退出时要关掉）；本来就在跑则返回 None（不动它）。"""
+        if _asr_alive():
+            log(f"[llm-talk] ASR 服务已在跑（{ASR_PORT}），不重复拉")
+            return None
+        log(f"[llm-talk] ASR 服务没跑，自动拉起 speech serve qwen3-asr-0.6b --port {ASR_PORT}")
+        self._status_label.config(text=GUI_TEXT['asr_starting'])
+        self._root.update()
+        try:
+            proc = _launch_asr()
+        except Exception as e:
+            log(f"[llm-talk] 拉起 ASR 服务失败: {e}，语音环继续但转写不可用")
+            self._status_label.config(text=GUI_TEXT['status'])
+            return None
+        # 等它就绪：模型加载要几秒到几十秒，轮询探测，最多等 60 秒
+        for _ in range(60):
+            await asyncio.sleep(1)
+            self._root.update()  # 等待期间保持 GUI 响应
+            if _asr_alive():
+                log(f"[llm-talk] ASR 服务就绪（pid={proc.pid}）")
+                self._status_label.config(text=GUI_TEXT['status'])
+                return proc
+        log(f"[llm-talk] ASR 服务拉起超时（pid={proc.pid}），语音环继续但转写可能失败")
+        self._status_label.config(text=GUI_TEXT['status'])
+        return proc
+
+    def stop_asr(self):
+        """语音环退出时关掉我们自己拉起的 ASR 进程（本来就在跑的不关）。"""
+        if self._asr_proc is not None:
+            try:
+                self._asr_proc.terminate()
+                log(f"[llm-talk] ASR 服务已关闭（pid={self._asr_proc.pid}）")
+            except Exception as e:
+                log(f"[llm-talk] 关闭 ASR 服务失败: {e}")
+            self._asr_proc = None
+
+    # ── 收音环：sounddevice 回调把音频块塞进队列 ──
+    def audio_callback(self, indata, frames, time, status):
+        if status:
+            log(f"[llm-talk] 音频流状态: {status}")
+        # 只在录音状态下把音频塞进队列
+        if self._recording:
+            self.audio_queue.put(indata.copy())
+
+    # ── VAD 环：能量检测判是不是说话 ──
+    def is_speech(self, audio_block):
+        rms = np.sqrt(np.mean(audio_block ** 2))
+        return rms > VAD_THRESHOLD
+
+    # ── STT 环：把切好的句子拼成 wav，HTTP 调 qwen3-asr 服务转写 ──
+    async def transcribe(self, audio_segments):
+        audio = np.concatenate(audio_segments).flatten()
+        # float32 → 16bit PCM，包成 wav 字节流（服务收 multipart 的 file 字段）
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes(pcm.tobytes())
+        wav_bytes = buf.getvalue()
+
+        # 阻塞 HTTP 放线程里跑，别卡事件循环——卡了 TTS 播放任务就排队延迟，
+        # 用户听到的是上一句的回复迟到出声
+        def _post():
+            r = httpx.post(
+                ASR_URL,
+                files={'file': ('utterance.wav', wav_bytes, 'audio/wav')},
+                data={'language': ASR_LANGUAGE, 'prompt': ASR_PROMPT},
+                timeout=30,
+            )
+            r.raise_for_status()
+            return r.json().get('text', '')
+
+        return (await asyncio.to_thread(_post)).strip()
+
+    def _on_transcription_done(self, task):
+        """转写完成回调：检查异常，清空任务引用"""
+        if task.exception():
+            log(f"[llm-talk] 转写异常：{task.exception()}")
+        # 任务完成后自动清空引用，允许下一次转写
+        self._transcription_done = True
+
+    async def _transcribe_and_send(self, segments):
+        """后台转写并发送：不阻塞主循环。
+        finally 里复位 _transcription_done——转写炸了也要放行下一句，
+        不然一次异常就把语音环锁死。"""
+        log(f"[llm-talk] 转写任务开始：{len(segments)} 块", console=False)
+        try:
+            text = await self.transcribe(segments)
+            # 空转写不打日志、不发桥，只记一行跳过
+            if not text:
+                log(f"[llm-talk] 空转写，跳过（{len(segments)} 块）", console=False)
+            elif is_exit_command(text):
+                log(f"[llm-talk] 收到退出指令\"{EXIT_COMMAND}\"，退出语音模式")
+                send_to_home(f"[语音] 用户说\"{text}\"，语音模式结束")
+                # 退出信号：主循环检测到这个标志就 break
+                self._exit_signal = True
+            else:
+                log(f"[llm-talk] 用户说：{text}", console=False)
+                send_to_home(f"[语音] 用户说：{text}")
+        except Exception as e:
+            log(f"[llm-talk] 转写异常：{e}")
+        finally:
+            self._transcription_done = True
+            log(f"[llm-talk] 转写任务结束，_transcription_done 复位", console=False)
+
+    # ── 主循环：收音→VAD 切句→STT→退出判定→发桥去家会话 ──
+    async def run(self):
+        # 设置 GUI 窗口
+        self.setup_gui()
+
+        # ASR 服务生命周期：启动前先探测，没活就拉起来
+        self._asr_proc = await self.ensure_asr()
+
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            blocksize=1600,  # 0.1s 一块，VAD 块数换算才确定
+            callback=self.audio_callback,
+        )
+        log(f"[llm-talk] 连续语音模式启动，按按钮控制录音")
+
+        with stream:
+            while True:
+                try:
+                    # 处理 GUI 事件（非阻塞）
+                    self._root.update()
+
+                    # 全局热键事件：热键线程塞队列，主线程取出来执行（跨线程安全）
+                    while True:
+                        try:
+                            ev = self._hotkey_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if ev == 'toggle':
+                            self.toggle_recording()
+                        elif ev == 'exit':
+                            self.exit_app()
+
+                    # 检查退出信号（任何状态都能退：录音中/暂停都行）
+                    if self._exit_signal:
+                        log("[llm-talk] 检测到退出信号，结束语音环")
+                        break
+
+                    if self._recording:
+                        block = self.audio_queue.get(timeout=1)
+
+                        # 转写缓冲：累积音频块
+                        self.audio_buffer.append(block)
+                        if self.is_speech(block):
+                            self.silence_count = 0
+                            self.speech_blocks += 1
+                        else:
+                            self.silence_count += 1
+
+                        # 触发转写：静音够 + 人声够 + 没在转写中
+                        self._trigger_transcription()
+                    else:
+                        # 暂停时：先把队列里没处理的块收进缓冲（F9 关掉时最后一两块还在队列里），
+                        # 再 flush——「录完马上停也可发送」，不等静音满 2 秒
+                        while not self.audio_queue.empty():
+                            block = self.audio_queue.get_nowait()
+                            self.audio_buffer.append(block)
+                            if self.is_speech(block):
+                                self.silence_count = 0
+                                self.speech_blocks += 1
+                            else:
+                                self.silence_count += 1
+                        self._trigger_transcription(force=True)
+                        await asyncio.sleep(0.1)
+
+                except queue.Empty:
+                    pass
+
+                # 让出事件循环，让后台转写任务有机会跑
+                await asyncio.sleep(0)
+
+        log("[llm-talk] 语音环结束")
+        self.stop_asr()  # 退出时关掉我们自己拉起的 ASR
+        self._root.destroy()
+
+
+# ══════════════════════════════════════════════════════════════
+# 5. 入口
+# ══════════════════════════════════════════════════════════════
+
+
+def main():
+    loop = VoiceLoop()
+    try:
+        asyncio.run(loop.run())
+    except KeyboardInterrupt:
+        log("退了…")
+        _log_file.close()
+
+
+if __name__ == "__main__":
+    main()

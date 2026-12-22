@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "llm-talk 语音对话",
+    "description": "连续语音模式：收音→VAD→STT→LLM→TTS→放音，带打断"
+  }
+}
