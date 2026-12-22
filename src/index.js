@@ -42,6 +42,17 @@ async function loadConfig() {
     pythonPath: '',
     language: 'zh',
     personaFile: 'prompt.md',
+    // 12-23 VAD 切句参数（可配）
+    silenceMs: 2000,
+    minSpeechMs: 300,
+    vadThreshold: 0.01,
+    // 12-23 中间 LLM 过滤 + 语音系统提示词
+    filterProvider: 'basalt',
+    filterModel: 'Qwen4-35B-A3B',
+    filterPromptFile: 'filter-prompt.md',
+    filterMaxTokens: 300,
+    filterTimeoutMs: 6000,
+    voicePromptFile: 'voice-prompt.md',
   }
   try {
     await writeFile(configPath, JSON.stringify(defaults, null, 2), 'utf8')
@@ -55,8 +66,52 @@ export async function apply(ctx, config) {
   const fileConfig = await loadConfig()
   const cfg = { ...fileConfig, ...config }
 
-  // voice_loop.py 子进程状态（toggle-voice 路由用）
-  let voiceChild = null
+  // 12-23 单一 voice 记录：child=voice_loop.py 子进程，sessionId=绑定会话（切会话不丢状态）
+  const voice = { child: null, sessionId: null }
+
+  // 12-23 启动 voice_loop.py 子进程（工具 llm_talk 与 toggle-voice 路由共用，避免起两个 child）
+  const startVoiceChild = (sessionId) => {
+    voice.sessionId = sessionId
+    const scriptPath = join(__dirname_pkg, 'voice_loop.py')
+    const child = spawn(cfg.pythonPath, [scriptPath], {
+      env: {
+        ...process.env,
+        // 脚本只管 收音+STT，转写经桥发去当前会话（当前会话用 speak_generation 回复用户）
+        LT_BRIDGE_FILE: cfg.bridgeFile,
+        LT_EXIT_COMMAND: cfg.exitCommand,
+        // 12-22 语言：小窗 GUI 文本按这个切换（zh/en）
+        LT_LANGUAGE: cfg.language || 'zh',
+        // 12-23 当前会话限定：转写发去这个会话（桥 say 支持 sessionId），不是家会话
+        LT_SESSION_ID: sessionId,
+        // 12-23 中间 LLM 过滤：voice_loop.py 调宿主 /voice/filter 给转写过滤总结
+        LT_FILTER_URL: `http://127.0.0.1:${server.address().port}/voice/filter`,
+        // HF 缓存：用插件自己的 .cache（setup.ps1 会建）
+        HF_HOME: join(__dirname_pkg, '..', '.cache'),
+      },
+      // Python 自己开一个控制台窗口打印日志（监控窗：上下文用量、你说什么、我回什么）
+      stdio: 'inherit',
+    })
+    voice.child = child
+    // 12-23 回调守卫：只有这个 child 还是当前 voice.child 才清理，
+    // 避免「停了 A 又起 B」时 A 的延迟退出事件误清掉 B 的记录
+    child.on('error', (err) => {
+      if (voice.child !== child) return
+      console.error(`[llm-talk] 启动 voice_loop.py 失败: ${err.message}`)
+      if (voice.sessionId) activeSessions.delete(voice.sessionId)  // 启动失败也要清理
+      voice.child = null
+      voice.sessionId = null
+    })
+    child.on('exit', (code) => {
+      if (voice.child !== child) return  // 已被停止分支清理或换了新 child，跳过
+      const boundSession = voice.sessionId  // 先记下绑定会话，清空后再用来发退出通知
+      console.log(`[llm-talk] voice_loop.py 退出，code=${code}`)
+      if (boundSession) activeSessions.delete(boundSession)  // 语音模式结束，清理标记
+      voice.child = null
+      voice.sessionId = null
+      // 语音结束：递话唤醒绑定会话（12-23 修：不再一律落回家会话）
+      notifyHome('[llm-talk] 语音模式结束了。', boundSession)
+    })
+  }
 
   // ── bridgeFile 解析：世界名（如 myworld）/ 相对路径 / 绝对路径；留空 = 用 DSH_HOME/worlds 下的默认桥 ──
   const dshHome = process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME, '.dsh')
@@ -85,22 +140,33 @@ export async function apply(ctx, config) {
     cfg.personaFile = join(__dirname_pkg, '..', cfg.personaFile)
   }
 
-  // ── 结束唤醒家会话：借 dsh-world 的桥把话递进去（token 每次重载都变，现读 bridge.json） ──
-  async function notifyHome(text) {
+  // ── 12-23 filter/voice prompt 文件解析：绝对路径原样用，相对路径在插件目录下解析；留空 = 用内置 fallback ──
+  if (cfg.filterPromptFile && !isAbsolute(cfg.filterPromptFile)) {
+    cfg.filterPromptFile = join(__dirname_pkg, '..', cfg.filterPromptFile)
+  }
+  if (cfg.voicePromptFile && !isAbsolute(cfg.voicePromptFile)) {
+    cfg.voicePromptFile = join(__dirname_pkg, '..', cfg.voicePromptFile)
+  }
+
+  // ── 结束唤醒会话：借 dsh-world 的桥把话递进去（token 每次重载都变，现读 bridge.json） ──
+  // 12-23 修：透传绑定会话 sessionId，退出通知发去语音环绑定的会话，不是一律落回家会话
+  async function notifyHome(text, sessionId) {
     try {
       const info = JSON.parse(await readFile(cfg.bridgeFile, 'utf8'))
+      const body = { text }
+      if (sessionId) body.sessionId = sessionId  // 桥 say 支持指定会话；不认时忽略、落家会话
       const res = await fetch(info.origin + info.sayPath, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-dsh-world-token': info.token,
         },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify(body),
       })
-      const body = await res.json().catch(() => ({}))
-      console.log(`[llm-talk] 家会话唤醒投递: ${res.status} ${JSON.stringify(body)}`)
+      const respBody = await res.json().catch(() => ({}))
+      console.log(`[llm-talk] 会话唤醒投递(${sessionId || 'home'}): ${res.status} ${JSON.stringify(respBody)}`)
     } catch (e) {
-      console.error(`[llm-talk] 唤醒家会话失败: ${e.message}`)
+      console.error(`[llm-talk] 唤醒会话失败: ${e.message}`)
     }
   }
 
@@ -196,6 +262,83 @@ export async function apply(ctx, config) {
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, description }))
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: e.message }))
+      }
+      return
+    }
+    // 12-23 过滤口：voice_loop.py 的转写 → 这里 → 中间 LLM 判有用 + 压缩摘要（basalt 直连，不从 Python 连）
+    if (req.method === 'POST' && req.url === '/voice/filter') {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      let parsed
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'bad json' }))
+        return
+      }
+      let finishReason = null
+      try {
+        const text = parsed.text || ''
+        // 过滤 prompt 从 filter-prompt.md 读（读不到落回内置短 prompt，不挡过滤）
+        let system = ''
+        if (cfg.filterPromptFile && existsSync(cfg.filterPromptFile)) {
+          try {
+            system = readFileSync(cfg.filterPromptFile, 'utf8')
+          } catch {
+            system = ''
+          }
+        }
+        if (!system) {
+          system = '你是语音转写的过滤器。判断转写有无有效信息，有则压缩成干净摘要。只输出 JSON：{"useful": bool, "summary": str, "reason": str}'
+        }
+        let out = ''
+        // 12-23 过滤模型走 config（filterProvider/filterModel/filterMaxTokens），留空落回 basalt/Qwen4-35B-A3B
+        for await (const chunk of ctx.llm.stream({
+          provider: cfg.filterProvider || 'basalt',
+          model: cfg.filterModel || 'Qwen4-35B-A3B',
+          system,
+          messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+          maxTokens: cfg.filterMaxTokens || 300,
+        })) {
+          if (chunk.type === 'text-delta') out += chunk.text
+          else if (chunk.type === 'finish') finishReason = chunk.reason
+        }
+        // finish.reason.kind 可能是 error/aborted（不抛异常），得自己检查
+        if (finishReason && (finishReason.kind === 'error' || finishReason.kind === 'aborted')) {
+          const detail = finishReason.failure
+            ? `${finishReason.failure.code}: ${finishReason.failure.message}`
+            : finishReason.kind
+          throw new Error(`LLM 流异常结束: ${detail}`)
+        }
+        // 解析模型输出 JSON（可能裹 ```json 围栏，先剥再抠 JSON 对象）
+        const cleaned = out.replace(/```json/gi, '').replace(/```/g, '').trim()
+        const start = cleaned.indexOf('{')
+        const end = cleaned.lastIndexOf('}')
+        let result = null
+        if (start >= 0 && end > start) {
+          try {
+            result = JSON.parse(cleaned.slice(start, end + 1))
+          } catch {
+            result = null
+          }
+        }
+        if (result && typeof result.useful === 'boolean') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            ok: true,
+            useful: result.useful,
+            summary: typeof result.summary === 'string' ? result.summary : '',
+            reason: typeof result.reason === 'string' ? result.reason : '',
+          }))
+        } else {
+          // 模型没吐出可解析 JSON：落回 useful=true、summary=原文（宁可多送不可漏送）
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, useful: true, summary: text, reason: 'filter 输出不可解析，落回原文' }))
+        }
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: false, error: e.message }))
@@ -366,8 +509,8 @@ export async function apply(ctx, config) {
     res.end()
   })
 
-  // 随机端口，起来后 execute 里读实际端口
-  server.listen(0, '127.0.0.1')
+  // 随机端口，起来后 execute 里读实际端口（12-23 修：await 到端口真正 bind，startVoiceChild 才能安全读 port）
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 
   // 注册工具 llm_talk
   ctx.tools.register({
@@ -392,47 +535,27 @@ export async function apply(ctx, config) {
       ],
     },
     async execute(params, context) {
+      // 12-23 假会话修复：拿不到 sessionId 直接报错，不用 'voice-mode' 占位
+      const sessionId = context?.session?.id
+      if (!sessionId) {
+        return { ok: 'false', message: '无法启动语音模式：拿不到当前会话 id' }
+      }
+      const running = voice.child && !voice.child.killed
+      if (running && voice.sessionId && voice.sessionId !== sessionId) {
+        // 12-23 语音环单例：已在别的会话跑，不起第二份、也不杀现有进程
+        return { ok: 'false', message: `语音模式已在会话 ${voice.sessionId} 运行，请先停掉再在当前会话启动` }
+      }
       // 当前会话限定：标记这个会话开了语音模式（抄 ZG2017 设计）
-      const sessionId = context?.session?.id || 'voice-mode'
       activeSessions.set(sessionId, true)
-
-      // 启动 voice_loop.py（Python 脚本实现语音交互循环）
-      const scriptPath = join(__dirname_pkg, 'voice_loop.py')
-      const port = server.address().port
-      const child = spawn(cfg.pythonPath, [scriptPath], {
-        env: {
-          ...process.env,
-          // 脚本只管 收音+STT，转写经桥发去家会话（家会话用 speak_generation 回复用户）
-          LT_BRIDGE_FILE: cfg.bridgeFile,
-          LT_EXIT_COMMAND: cfg.exitCommand,
-          // 12-22 语言：小窗 GUI 文本按这个切换（zh/en）
-          LT_LANGUAGE: cfg.language || 'zh',
-          // 12-23 当前会话限定：转写发去这个会话（桥 say 支持 sessionId），不是家会话
-          LT_SESSION_ID: sessionId,
-          // HF 缓存：用插件自己的 .cache（setup.ps1 会建）
-          HF_HOME: existsSync(join(__dirname_pkg, '..', '.cache'))
-            ? join(__dirname_pkg, '..', '.cache')
-            : join(__dirname_pkg, '..', '.cache'),
-        },
-        // Python 自己开一个控制台窗口打印日志（监控窗：上下文用量、你说什么、我回什么）
-        stdio: 'inherit',
-      })
-
-      child.on('error', (err) => {
-        console.error(`[llm-talk] 启动 voice_loop.py 失败: ${err.message}`)
-        activeSessions.delete(sessionId)  // 启动失败也要清理
-      })
-
-      child.on('exit', (code) => {
-        console.log(`[llm-talk] voice_loop.py 退出，code=${code}`)
-        activeSessions.delete(sessionId)  // 语音模式结束，清理标记
-        // 语音结束：递话唤醒家会话，去 voice_logs 取回这次对话的摘要
-        notifyHome('[llm-talk] 语音模式结束了。')
-      })
-
+      // 12-23 单一 voice 记录：已有活 child 就复用（幂等），没有才新起并绑定会话
+      if (!running) {
+        startVoiceChild(sessionId)
+      }
       return {
         ok: 'true',
-        message: '已连续语音模式，收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回）。说"停"退出。',
+        message: running
+          ? '语音模式已在运行，复用当前语音环（收音→VAD→STT→过滤总结→发桥去当前会话）。'
+          : '已连续语音模式，收音→VAD→STT→过滤总结→发桥去当前会话（当前会话用 speak_generation 回）。说"停"退出。',
       }
     },
   })
@@ -523,6 +646,18 @@ export async function apply(ctx, config) {
         res.end(JSON.stringify({ ok: true, language: cfg.language || 'zh' }))
         return
       }
+      if (pathname === '/llm-talk-api/state') {
+        // 12-23 状态查询：客户端轮询这个决定按钮亮不亮，不再自己存一份本地 state
+        // running=语音环活着没，sessionId=绑定会话（按钮只对该会话亮）
+        const running = !!(voice.child && !voice.child.killed)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          running,
+          sessionId: running ? voice.sessionId : null,
+        }))
+        return
+      }
       if (pathname === '/llm-talk-api/toggle-voice') {
         // 切换语音模式：主动按钮激活（抄 ZG2017 设计，不用工具激活）
         let body = ''
@@ -535,48 +670,50 @@ export async function apply(ctx, config) {
           res.end(JSON.stringify({ ok: false, message: 'bad json' }))
           return
         }
-        const sessionId = parsed.sessionId || 'voice-mode'  // 当前会话 id（客户端传或默认）
+        // 12-23 假会话修复：激活时 sessionId 必传，不用 'voice-mode' 占位
+        const sessionId = parsed.sessionId
+        const running = !!(voice.child && !voice.child.killed)
         if (parsed.active) {
+          if (!sessionId) {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, message: '激活语音模式需要 sessionId' }))
+            return
+          }
+          if (running && voice.sessionId && voice.sessionId !== sessionId) {
+            // 12-23 语音环单例：已在别的会话跑，拒绝（409），不杀现有进程
+            res.writeHead(409, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, message: `语音模式已在会话 ${voice.sessionId} 运行`, sessionId: voice.sessionId }))
+            return
+          }
           activeSessions.set(sessionId, true)
-          // 启动 voice_loop.py（如果还没启动）
-          if (!voiceChild || voiceChild.killed) {
-            const scriptPath = join(__dirname_pkg, 'voice_loop.py')
-            voiceChild = spawn(cfg.pythonPath, [scriptPath], {
-              env: {
-                ...process.env,
-                LT_BRIDGE_FILE: cfg.bridgeFile,
-                LT_EXIT_COMMAND: cfg.exitCommand,
-                LT_LANGUAGE: cfg.language || 'zh',
-                LT_SESSION_ID: sessionId,  // 当前会话 id：转写发去这个会话，不是家会话
-                HF_HOME: existsSync(join(__dirname_pkg, '..', '.cache'))
-                  ? join(__dirname_pkg, '..', '.cache')
-                  : join(__dirname_pkg, '..', '.cache'),
-              },
-              stdio: 'inherit',
-            })
-            voiceChild.on('exit', (code) => {
-              console.log(`[llm-talk] voice_loop.py 退出，code=${code}`)
-              activeSessions.delete(sessionId)
-              voiceChild = null
-              notifyHome('[llm-talk] 语音模式结束了。')
-            })
+          if (!running) {
+            startVoiceChild(sessionId)  // 启动 voice_loop.py 并绑定会话
           }
-        } else {
-          activeSessions.delete(sessionId)
-          // 停止 voice_loop.py（如果在跑）。12-23 修：kill() 只杀 Python 主进程，
-          // 它拉起的 speech.exe ASR 子进程会残留——用 taskkill /T 连子进程树一起杀。
-          if (voiceChild && !voiceChild.killed) {
-            const pid = voiceChild.pid
-            try {
-              spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-            } catch {
-              voiceChild.kill()  // taskkill 失败就退回普通 kill
-            }
-            voiceChild = null
+          // 已在跑（同会话）：复用，不起第二份
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, active: true, reused: running, sessionId }))
+          return
+        }
+        // active:false — 停止语音模式
+        if (running) {
+          const child = voice.child
+          const boundSession = voice.sessionId
+          const pid = child.pid
+          // 12-23 停止先清记录（/state 立刻显示没跑，紧接着换会话启动不会撞 409）
+          voice.child = null
+          voice.sessionId = null
+          if (boundSession) activeSessions.delete(boundSession)
+          try {
+            // 12-23 修：taskkill /T 连子进程树一起杀（否则 speech.exe ASR 子进程残留）
+            spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+          } catch {
+            child.kill()  // taskkill 失败就退回普通 kill
           }
+          // 12-23 退出通知发去绑定会话（不再一律落回家会话）
+          notifyHome('[llm-talk] 语音模式结束了。', boundSession)
         }
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, active: !!parsed.active }))
+        res.end(JSON.stringify({ ok: true, active: false }))
         return
       }
       res.writeHead(404, { 'content-type': 'application/json' })
@@ -600,14 +737,35 @@ export async function apply(ctx, config) {
           persona = ''
         }
       }
-      const base = '你现在在语音对话模式（回复会被朗读，不是显示为文字）。简短口语化回答，不要 markdown 列表/标题/表格/代码块。回复控制在 1-2 短句（约 40-60 中文字或 15-20 英文词）。用用户刚才说话的语言回复。'
+      // 12-23 语音系统提示词：从 voicePromptFile（voice-prompt.md）读，读不到落回内置短 prompt
+      let base = ''
+      if (cfg.voicePromptFile && existsSync(cfg.voicePromptFile)) {
+        try {
+          base = readFileSync(cfg.voicePromptFile, 'utf8').trim()
+        } catch {
+          base = ''
+        }
+      }
+      if (!base) {
+        base = '你现在在语音对话模式（回复会被朗读，不是显示为文字）。简短口语化回答，不要 markdown 列表/标题/表格/代码块。回复控制在 1-2 短句（约 40-60 中文字或 15-20 英文词）。用用户刚才说话的语言回复。'
+      }
       return persona ? `${persona}\n\n---\n\n${base}` : base
     },
   })
   ctx.effect(() => sectionDisposer, 'llm-talk: system-prompt section')
 
-  // 返回 cleanup
+  // 返回 cleanup（12-23 修：清理时连语音子进程一起杀，避免孤儿收音进程）
   return () => {
+    if (voice.child && !voice.child.killed) {
+      const pid = voice.child.pid
+      try {
+        spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+      } catch {
+        voice.child.kill()  // taskkill 失败就退回普通 kill
+      }
+      voice.child = null
+      voice.sessionId = null
+    }
     server.close()
   }
 }

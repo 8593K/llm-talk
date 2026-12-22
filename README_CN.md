@@ -78,11 +78,20 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
   "speechExe": "",             // 留空 = 默认路径（LOCALAPPDATA/Programs/speech.cpp/current/speech.exe）
   "pythonPath": "",            // 留空 = 自动找插件自己的 .venv
   "language": "zh",            // 界面语言：zh（中文）/ en（英文），默认中文
-  "personaFile": "prompt.md"   // 人设档案文件，注入语音模式提示词；绝对路径或相对插件目录；默认 prompt.md；留空 = 不注入人设
+  "personaFile": "prompt.md",  // 人设档案文件，注入语音模式提示词；绝对路径或相对插件目录；默认 prompt.md；留空 = 不注入人设
+  "silenceMs": 2000,           // 距最后一个说话块满多少毫秒静音就切句（默认 2s）
+  "minSpeechMs": 300,          // 一句里至少多少毫秒人声才算数（默认 0.3s）
+  "vadThreshold": 0.01,        // VAD 能量阈值，噪声大可调到 0.02~0.03
+  "filterProvider": "basalt",  // 中间 LLM 过滤的 provider
+  "filterModel": "Qwen4-35B-A3B", // 中间 LLM 过滤的 model（注意大小写）
+  "filterPromptFile": "filter-prompt.md", // 过滤 prompt 文件
+  "filterMaxTokens": 300,      // 过滤 LLM 的 maxTokens
+  "filterTimeoutMs": 6000,     // 过滤 LLM 超时（毫秒），超时 fail-open 原文直送
+  "voicePromptFile": "voice-prompt.md" // 语音系统提示词文件（派工/汇报/改主意规则）
 }
 ```
 
-> **注意**：语音环自己不调 LLM——它收音、转写、把文字经桥送到代理的家会话。LLM（理解+回话）跑在家会话里，所以模型在家会话那边配，不在 llm-talk 的 config 里。
+> **注意**：语音环收音、转写后，**经中间 LLM（basalt，走宿主 `/voice/filter`）过滤总结，再发桥**送到当前绑定的会话。主 LLM（理解+回话）跑在绑定会话里，所以主模型在会话那边配；过滤模型在 llm-talk 的 config 里配（`filterProvider`/`filterModel`）。过滤失败会 fail-open（原文直送），不丢话。
 
 `cordis.patch.yml` 里的配置覆盖 `config.json`（优先级：cordis > config.json > 内置默认）。
 
@@ -102,13 +111,15 @@ llm-talk/
 ├── cordis.patch.yml      # 插件配置（DSH 加载）
 ├── config.json           # 外置配置（JS/Python 共用）
 ├── prompt.md             # 人设档案（注入语音模式提示词）
+├── filter-prompt.md      # 中间 LLM 过滤 prompt（判有效信息 + 压缩摘要）
+├── voice-prompt.md       # 语音系统提示词（派工/汇报/改主意规则）
 ├── requirements.txt      # Python 依赖
 ├── icon.svg              # 插件图标
 ├── locale/               # 多语言（zh/en）
 ├── src/
-│   ├── index.js          # 插件主逻辑（HTTP 代理 + 工具注册）
-│   ├── client.js         # Client 半边（设置页按钮）
-│   └── voice_loop.py     # 语音交互循环（收音→VAD→STT→发桥）
+│   ├── index.js          # 插件主逻辑（HTTP 代理 + 工具注册 + /voice/filter 过滤端点）
+│   ├── client.js         # Client 半边（设置页按钮，状态由宿主 /state 轮询决定）
+│   └── voice_loop.py     # 语音交互循环（收音→VAD 切句→STT→过滤总结→发桥）
 └── scripts/
     ├── install.ps1       # 一键安装（venv+依赖+检查 speech/桥+装进 DSH）
     ├── setup.ps1         # 环境搭建（建 .venv + 装依赖）

@@ -3,13 +3,15 @@ llm-talk 语音交互循环
 12-21 策略反转：脚本只管 收音→VAD→STT，转写经桥发去家会话，
 家会话收话用 speak_generation 回复用户。脚本不调 LLM、不做 TTS。
 12-22 STT 换 speech.cpp qwen3-asr-0.6b：HTTP 调服务转写，本地不再养模型。
+12-23 切句+过滤：距最后一个说话块满 2s 切句，切好的句进 asyncio.Queue 由单 worker
+串行处理（ASR→中间 LLM 过滤总结→发桥），不再用 _transcription_done 单标志。
 
 结构（12-21 重构，三层）：
   1. 运行环境：监控窗 / UTF-8 / 落盘日志
-  2. 配置：env 变量 + 常量（桥 / 退出指令 / 音频 / VAD）
-  3. 纯函数层：无状态逻辑（退出判定 / 发桥）
+  2. 配置：env 变量 + 常量（桥 / 退出指令 / 音频 / VAD / 过滤）
+  3. 纯函数层：无状态逻辑（退出判定 / 发桥 / 过滤）
      —— 修 bug 只看单个函数，扩展只加函数，不动管线
-  4. VoiceLoop 类：持状态 + 编排管线（收音 / STT / 发桥 / 主循环）
+  4. VoiceLoop 类：持状态 + 编排管线（收音 / 切句 / STT / 过滤 / 发桥 / 主循环）
 """
 import asyncio
 import io
@@ -110,6 +112,11 @@ SESSION_ID = os.getenv('LT_SESSION_ID') or ''
 # ── 行为 ──
 EXIT_COMMAND = os.getenv('LT_EXIT_COMMAND') or _cfg.get('exitCommand', '停')
 
+# ── 12-23 中间 LLM 过滤（宿主 /voice/filter）：转写先过这里判有效+压缩摘要，再发桥 ──
+# 留空 = 不过滤，原文直接发桥
+FILTER_URL = os.getenv('LT_FILTER_URL', '').strip()
+FILTER_TIMEOUT = float(os.getenv('LT_FILTER_TIMEOUT_MS') or _cfg.get('filterTimeoutMs') or 6000) / 1000.0
+
 # ── 语言（设置页 Language 选项，小窗和设置页面跟着切）──
 # 留空 = 中文
 LANGUAGE = (os.getenv('LT_LANGUAGE') or _cfg.get('language') or 'zh').lower()
@@ -143,11 +150,16 @@ GUI_TEXT = {
 # ── 音频 / VAD ──
 SAMPLE_RATE = 16000
 CHANNELS = 1
-VAD_THRESHOLD = 0.01
-# 12-22 治刷屏：每块 0.1s（blocksize=1600），静音满 2s 才截句，
-# 且句子里至少 0.3s 人声才触发——不然换个气就截一句，桥被刷屏
-SILENCE_BLOCKS = 20
-MIN_SPEECH_BLOCKS = 3
+BLOCK_SECONDS = 0.1  # 每块 0.1s（blocksize=1600），切句块数换算才确定
+VAD_THRESHOLD = float(os.getenv('LT_VAD_THRESHOLD') or _cfg.get('vadThreshold') or 0.01)
+# 12-23 治刷屏：距最后一个说话块满配置毫秒静音就切句（默认 2s），
+# 且句子里至少配置毫秒人声（默认 0.3s）才触发——不然换个气就截一句，桥被刷屏
+SILENCE_MS = int(os.getenv('LT_SILENCE_MS') or _cfg.get('silenceMs') or 2000)
+MIN_SPEECH_MS = int(os.getenv('LT_MIN_SPEECH_MS') or _cfg.get('minSpeechMs') or 300)
+SILENCE_BLOCKS = max(1, round(SILENCE_MS / 1000.0 / BLOCK_SECONDS))
+MIN_SPEECH_BLOCKS = max(1, round(MIN_SPEECH_MS / 1000.0 / BLOCK_SECONDS))
+TAIL_KEEP_BLOCKS = 2  # 切句时保留的尾部静音块数（留住语句自然收尾）
+MAX_UTTERANCE_BLOCKS = 600  # 12-23 单句硬上限（60s）：防止一直说不停把单句撑到无限长
 
 # ── STT：speech.cpp qwen3-asr 服务（speech serve qwen3-asr-0.6b --port 52000）──
 # language auto = 让模型自己认语言；prompt = 喂给模型的名字/术语，转写时按它写
@@ -175,13 +187,14 @@ log(f"STT 配置: {ASR_URL} language={ASR_LANGUAGE} prompt={ASR_PROMPT}")
 
 
 def is_exit_command(text):
-    """退出指令判定：去掉标点和空格后，等于/开头/结尾是退出指令都算。
-    "停""停。""停一下""好，停。"都退出；"暂停一下""它停在第三集"不会误触。"""
+    """退出指令判定（12-23 收窄）：整句等于退出指令，或退出指令后仅跟语气词。
+    "停""停一下""停吧""停了"退出；"停下来想想""先别停"不误触。"""
     normalized = re.sub(r'[\s。，、！？；：,.!?;:～~…·]+', '', text or '')
-    cmd = EXIT_COMMAND.strip()
-    return bool(normalized) and (
-        normalized == cmd or normalized.startswith(cmd) or normalized.endswith(cmd)
-    )
+    cmd = re.escape(EXIT_COMMAND.strip())
+    if not cmd:
+        return False
+    # 整句 = 退出指令，或 退出指令 + 语气词（一下/吧/啊/了）
+    return bool(re.fullmatch(rf'{cmd}(一下|吧|啊|了)?', normalized))
 
 
 def send_to_home(text):
@@ -207,8 +220,34 @@ def send_to_home(text):
             timeout=5,
         )
         log(f"[llm-talk] 发去当前会话({SESSION_ID or 'home'}): {r.status_code} {text[:30]}", console=False)
+        # 12-23 只有 202 才算投递成功；非 202 醒目记日志（带上 body 里的错误信息）
+        if r.status_code != 202:
+            log(f"[llm-talk] ⚠️ 桥未回 202（实际 {r.status_code}），消息可能没送到: {text[:30]} body={r.text[:120]}")
     except Exception as e:
         log(f"[llm-talk] 发当前会话失败（不影响语音）: {e}")
+
+
+async def filter_transcript(text):
+    """12-23 中间 LLM 过滤：调宿主 /voice/filter（basalt），判转写有无有效信息 + 压缩摘要。
+    没配 FILTER_URL、超时、解析失败都 fail-open：原文直送，不丢主人说的话。
+    阻塞 HTTP 放线程里跑，不卡事件循环。返回 (useful, summary, reason)。"""
+    if not FILTER_URL:
+        return True, text, 'no-filter'
+
+    def _post():
+        r = httpx.post(FILTER_URL, json={'text': text, 'sessionId': SESSION_ID}, timeout=FILTER_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+
+    try:
+        data = await asyncio.to_thread(_post)
+        useful = bool(data.get('useful', True))
+        summary = (data.get('summary') or '').strip() or text
+        reason = (data.get('reason') or '').strip()
+        return useful, summary, reason
+    except Exception as e:
+        log(f"[llm-talk] 过滤服务失败，原文直送: {e}")
+        return True, text, f'filter 失败: {e}'
 
 
 # ── ASR 服务生命周期辅助（启动探测拉起，退出关掉）──
@@ -241,20 +280,23 @@ class VoiceLoop:
     def __init__(self):
         # STT 走 speech.cpp qwen3-asr 服务（HTTP），本地不养模型
         self.audio_queue = queue.Queue()
-        # 后台转写状态
-        self._transcription_done = True
         self._exit_signal = False
         # 录音状态：True=正在录，False=暂停
+        # 12-23 改回 F9 切换：启动即暂停，按 F9 开始录音（避免通话一直持续）
+        # F9/F10 热键保留：F9 切暂停/恢复，F10 退出
         self._recording = False
         # GUI 窗口和按钮（在 setup_gui 里创建）
         self._root = None
         self._record_btn = None
         # 我们拉起的 ASR 进程（None = 本来就在跑，不管它生命周期）
         self._asr_proc = None
-        # 转写缓冲状态（提到实例上，暂停时 flush 也读得到）
-        self.audio_buffer = []
-        self.silence_count = 0
-        self.speech_blocks = 0
+        # 12-23 切句缓冲状态：_utt=当前句音频块，_speech_blocks/_silence_blocks=VAD 计数
+        self._utt = []
+        self._speech_blocks = 0
+        self._silence_blocks = 0
+        # 12-23 串行处理队列：切好的句进 _pending，单个 worker 串行处理（run() 里创建）
+        self._pending = None
+        self._worker = None
         # 全局热键事件队列（热键线程 put，主循环 get，12-22 修跨线程炸）
         self._hotkey_queue = queue.Queue()
 
@@ -283,6 +325,14 @@ class VoiceLoop:
             command=self.toggle_recording
         )
         self._record_btn.pack(pady=10)
+
+        # 12-23 改回 F9 切换：初始即暂停态（绿按钮「开始录音」+ 状态提示按 F9 开始）
+        if self._recording:
+            self._record_btn.config(text=GUI_TEXT['stop'], bg="#f44336")
+            self._status_label.config(text=GUI_TEXT['recording'])
+        else:
+            self._record_btn.config(text=GUI_TEXT['start'], bg="#4CAF50")
+            self._status_label.config(text=GUI_TEXT['status'])
 
         # 退出按钮
         tk.Button(
@@ -351,6 +401,7 @@ class VoiceLoop:
         """切换录音状态"""
         self._recording = not self._recording
         if self._recording:
+            self._reset_utterance()  # 恢复录音时从干净缓冲起新句，不混入暂停前的残留
             self._record_btn.config(text=GUI_TEXT['stop'], bg="#f44336")
             self._status_label.config(text=GUI_TEXT['recording'])
             log("[llm-talk] 开始录音")
@@ -360,21 +411,85 @@ class VoiceLoop:
             log("[llm-talk] 录音已暂停")
             # flush 交给主循环 else 分支做（先把队列尾块收进缓冲再发，见 run()）
 
-    def _trigger_transcription(self, force=False):
-        """缓冲里有够多的人声就截一句去转写发桥。force=True 用于暂停时 flush
-        （录完马上停，不等静音满 2 秒也要发）。返回是否触发了转写。"""
-        if (self.audio_buffer and self.speech_blocks >= MIN_SPEECH_BLOCKS
-                and self._transcription_done
-                and (force or self.silence_count >= SILENCE_BLOCKS)):
-            segments = self.audio_buffer.copy()
-            log(f"[llm-talk] 触发转写：{len(segments)} 块，silence_count={self.silence_count}", console=False)
-            self.audio_buffer = []
-            self.silence_count = 0
-            self.speech_blocks = 0
-            self._transcription_done = False
-            asyncio.create_task(self._transcribe_and_send(segments))
-            return True
-        return False
+    # ── 12-23 切句与串行处理：满 2s 静音切一句，切好的句进队列，单 worker 串行处理 ──
+    def _reset_utterance(self):
+        """清空当前句的缓冲状态（切句后、恢复录音时调用）"""
+        self._utt = []
+        self._speech_blocks = 0
+        self._silence_blocks = 0
+
+    def _feed(self, block):
+        """主循环每拿到一块音频调一次：VAD 计数、进当前句缓冲；
+        人声够 + 尾部静音够就切句进处理队列。句前静音直接丢弃不进缓冲。"""
+        speech = self.is_speech(block)
+        # 句前静音：还没开始说话就不缓冲，避免缓冲被前导静音拖长
+        if not self._utt and not speech:
+            return
+        self._utt.append(block)
+        if speech:
+            self._speech_blocks += 1
+            self._silence_blocks = 0
+        else:
+            self._silence_blocks += 1
+        # 12-23 单句硬上限：太长（60s）就强制切，防一直说不停把单句撑到无限长
+        if len(self._utt) >= MAX_UTTERANCE_BLOCKS:
+            self._cut_utterance(force=True)
+        # 距最后一个说话块满静音（SILENCE_BLOCKS 块）且句内人声够（MIN_SPEECH_BLOCKS 块）→ 切句
+        elif self._speech_blocks >= MIN_SPEECH_BLOCKS and self._silence_blocks >= SILENCE_BLOCKS:
+            self._cut_utterance(tail_blocks=TAIL_KEEP_BLOCKS)
+        # 12-23 静音够但人声不够（太短不算一句）→ 丢缓冲，防缓冲被纯静音拖到无限长
+        elif self._silence_blocks >= SILENCE_BLOCKS and self._speech_blocks < MIN_SPEECH_BLOCKS:
+            self._reset_utterance()
+
+    def _cut_utterance(self, tail_blocks=0, force=False):
+        """切当前句：人声不够就只清缓冲不发；force=True（暂停 flush）全带走，
+        否则裁掉多余尾部静音只留 tail_blocks 块。切好的句进 _pending 队列。
+        返回是否切了一句。"""
+        if not self._utt or self._speech_blocks < MIN_SPEECH_BLOCKS:
+            self._reset_utterance()
+            return False
+        if force:
+            segs = list(self._utt)  # 暂停 flush：全带走，不等静音满
+        else:
+            end = max(1, len(self._utt) - tail_blocks)
+            segs = self._utt[:end]  # 裁掉多余尾部静音
+        self._reset_utterance()
+        self._pending.put_nowait(segs)
+        log(f"[llm-talk] 切句入队：{len(segs)} 块", console=False)
+        return True
+
+    async def _process_worker(self):
+        """唯一的转写/过滤/发桥 worker：串行消费 _pending 里切好的句子，
+        不再用单标志控制并发——一句处理完才处理下一句，顺序不乱。"""
+        while True:
+            segments = await self._pending.get()
+            try:
+                await self._process_utterance(segments)
+            except Exception as e:
+                log(f"[llm-talk] 处理句子异常：{e}")
+            finally:
+                self._pending.task_done()
+
+    async def _process_utterance(self, segments):
+        """处理一句：转写 → 退出指令判定 → 中间 LLM 过滤总结 → 发桥。"""
+        text = await self.transcribe(segments)
+        # 空转写：不发桥，只记一行跳过
+        if not text:
+            log(f"[llm-talk] 空转写，跳过（{len(segments)} 块）", console=False)
+            return
+        if is_exit_command(text):
+            log(f"[llm-talk] 收到退出指令\"{EXIT_COMMAND}\"，退出语音模式")
+            await asyncio.to_thread(send_to_home, f"[语音] 用户说\"{text}\"，语音模式结束")
+            # 退出信号：主循环检测到这个标志就 break
+            self._exit_signal = True
+            return
+        log(f"[llm-talk] 用户说：{text}", console=False)
+        # 中间 LLM 过滤：useful=false 丢弃，true 只送 summary 给桥
+        useful, summary, reason = await filter_transcript(text)
+        if not useful:
+            log(f"[llm-talk] 过滤判无有效信息，丢弃（理由：{reason}）", console=False)
+            return
+        await asyncio.to_thread(send_to_home, f"[语音] 用户说：{summary}")
 
     # ── ASR 服务生命周期（启动探测拉起，退出关掉）──
     async def ensure_asr(self):
@@ -454,41 +569,14 @@ class VoiceLoop:
 
         return (await asyncio.to_thread(_post)).strip()
 
-    def _on_transcription_done(self, task):
-        """转写完成回调：检查异常，清空任务引用"""
-        if task.exception():
-            log(f"[llm-talk] 转写异常：{task.exception()}")
-        # 任务完成后自动清空引用，允许下一次转写
-        self._transcription_done = True
-
-    async def _transcribe_and_send(self, segments):
-        """后台转写并发送：不阻塞主循环。
-        finally 里复位 _transcription_done——转写炸了也要放行下一句，
-        不然一次异常就把语音环锁死。"""
-        log(f"[llm-talk] 转写任务开始：{len(segments)} 块", console=False)
-        try:
-            text = await self.transcribe(segments)
-            # 空转写不打日志、不发桥，只记一行跳过
-            if not text:
-                log(f"[llm-talk] 空转写，跳过（{len(segments)} 块）", console=False)
-            elif is_exit_command(text):
-                log(f"[llm-talk] 收到退出指令\"{EXIT_COMMAND}\"，退出语音模式")
-                send_to_home(f"[语音] 用户说\"{text}\"，语音模式结束")
-                # 退出信号：主循环检测到这个标志就 break
-                self._exit_signal = True
-            else:
-                log(f"[llm-talk] 用户说：{text}", console=False)
-                send_to_home(f"[语音] 用户说：{text}")
-        except Exception as e:
-            log(f"[llm-talk] 转写异常：{e}")
-        finally:
-            self._transcription_done = True
-            log(f"[llm-talk] 转写任务结束，_transcription_done 复位", console=False)
-
-    # ── 主循环：收音→VAD 切句→STT→退出判定→发桥去家会话 ──
+    # ── 主循环：收音→VAD 切句→STT→退出判定→过滤→发桥去当前会话 ──
     async def run(self):
         # 设置 GUI 窗口
         self.setup_gui()
+
+        # 12-23 串行处理：切好的句进 _pending，单个 worker 串行消费（转写→过滤→发桥）
+        self._pending = asyncio.Queue()
+        self._worker = asyncio.create_task(self._process_worker())
 
         # ASR 服务生命周期：启动前先探测，没活就拉起来
         self._asr_proc = await self.ensure_asr()
@@ -496,10 +584,10 @@ class VoiceLoop:
         stream = sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=CHANNELS,
-            blocksize=1600,  # 0.1s 一块，VAD 块数换算才确定
+            blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),  # 0.1s 一块，切句块数换算才确定
             callback=self.audio_callback,
         )
-        log(f"[llm-talk] 连续语音模式启动，按按钮控制录音")
+        log(f"[llm-talk] 连续语音模式启动（F9 切录音，F10 退出）")
 
         with stream:
             while True:
@@ -524,39 +612,39 @@ class VoiceLoop:
                         break
 
                     if self._recording:
-                        block = self.audio_queue.get(timeout=1)
-
-                        # 转写缓冲：累积音频块
-                        self.audio_buffer.append(block)
-                        if self.is_speech(block):
-                            self.silence_count = 0
-                            self.speech_blocks += 1
+                        # 12-23 非阻塞取块：不再阻塞等 1s，没块就小睡让出事件循环
+                        try:
+                            block = self.audio_queue.get_nowait()
+                        except queue.Empty:
+                            block = None
+                        if block is not None:
+                            self._feed(block)
                         else:
-                            self.silence_count += 1
-
-                        # 触发转写：静音够 + 人声够 + 没在转写中
-                        self._trigger_transcription()
+                            await asyncio.sleep(0.02)
                     else:
                         # 暂停时：先把队列里没处理的块收进缓冲（F9 关掉时最后一两块还在队列里），
                         # 再 flush——「录完马上停也可发送」，不等静音满 2 秒
                         while not self.audio_queue.empty():
                             block = self.audio_queue.get_nowait()
-                            self.audio_buffer.append(block)
-                            if self.is_speech(block):
-                                self.silence_count = 0
-                                self.speech_blocks += 1
-                            else:
-                                self.silence_count += 1
-                        self._trigger_transcription(force=True)
-                        await asyncio.sleep(0.1)
+                            self._feed(block)
+                        if self._utt:
+                            self._cut_utterance(force=True)
+                        await asyncio.sleep(0.05)
 
                 except queue.Empty:
                     pass
 
-                # 让出事件循环，让后台转写任务有机会跑
+                # 让出事件循环，让后台 worker 有机会跑
                 await asyncio.sleep(0)
 
         log("[llm-talk] 语音环结束")
+        # 12-23 退出清理前显式停 worker：cancel 串行处理任务并等它收尾
+        if self._worker is not None:
+            self._worker.cancel()
+            try:
+                await self._worker
+            except asyncio.CancelledError:
+                pass
         self.stop_asr()  # 退出时关掉我们自己拉起的 ASR
         self._root.destroy()
 

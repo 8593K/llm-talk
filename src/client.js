@@ -9,21 +9,53 @@ window.__ModuleLoader__.load({
     const { useState, useEffect } = React
 
     // Composer toggle 按钮（抄 ZG2017 设计：挂在 conversation.input.left，composer 里的圆形按钮）
+    // D1：按钮状态完全由宿主决定——轮询 GET /llm-talk-api/state，不把组件本地 state 当真源
     function ComposerVoiceMode(props) {
       const React = require('react')
       const [active, setActive] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
 
+      // 轮询宿主语音状态：只有「语音环在跑 且 绑定会话就是当前会话」才点亮
+      const pollState = React.useCallback(async () => {
+        try {
+          const res = await fetch('/llm-talk-api/state')
+          const r = await res.json()
+          if (r && r.ok) {
+            setActive(!!r.running && r.sessionId === props.sessionId)
+          }
+        } catch (e) {
+          // 轮询失败：保持当前状态，不闪断
+        }
+      }, [props.sessionId])
+
+      React.useEffect(() => {
+        pollState()                       // 首帧立即拉一次（切回会话 A 时按钮即刻亮）
+        const t = setInterval(pollState, 1000)  // 每 1s 轮询（≤1.5s 内点亮）
+        return () => clearInterval(t)
+      }, [pollState])
+
+      // D3：检查返回 ok，失败回滚（乐观更新先行，失败/网络错都弹回并立刻同步宿主真态）
       const toggleVoice = async () => {
+        if (busy) return
         const next = !active
+        setBusy(true)
         setActive(next)
         try {
-          await fetch('/llm-talk-api/toggle-voice', {
+          const res = await fetch('/llm-talk-api/toggle-voice', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sessionId: props.sessionId, active: next }),
           })
+          const r = await res.json().catch(() => ({}))
+          if (!res.ok || !r.ok) {
+            setActive(!next)  // 失败回滚（如 409 异会话冲突 / 400 缺 sessionId）
+          }
         } catch (e) {
           console.error('[llm-talk] toggle voice failed:', e.message)
+          setActive(!next)    // 网络错也回滚
+        } finally {
+          setBusy(false)
+          pollState()         // 切换后立刻与宿主真态对齐
         }
       }
 
@@ -79,7 +111,29 @@ window.__ModuleLoader__.load({
       const [language, setLanguage] = useState('zh')
       const [saving, setSaving] = useState(false)
       const [saveStatus, setSaveStatus] = useState('')
-      const [voiceActive, setVoiceActive] = useState(false)  // 语音模式是否激活
+      // D2：语音状态由宿主决定——轮询 /state，不再另存一份本地 voiceActive
+      const [voiceRunning, setVoiceRunning] = useState(false)
+      const voiceSessionRef = React.useRef(null)  // 最近一次绑定会话 id（切换时带 sessionId 用）
+
+      // 轮询宿主语音状态：running 决定按钮亮灭；sessionId 记下来供 toggle 携带
+      const pollVoiceState = React.useCallback(async () => {
+        try {
+          const res = await fetch('/llm-talk-api/state')
+          const r = await res.json()
+          if (r && r.ok) {
+            setVoiceRunning(!!r.running)
+            if (r.sessionId) voiceSessionRef.current = r.sessionId
+          }
+        } catch (e) {
+          // 轮询失败：保持当前状态，不闪断
+        }
+      }, [])
+
+      React.useEffect(() => {
+        pollVoiceState()                            // 进设置页首帧即拉一次
+        const t = setInterval(pollVoiceState, 1500) // 每 1.5s 轮询，与宿主对齐
+        return () => clearInterval(t)
+      }, [pollVoiceState])
 
       // 语言切换：只改内存，点保存才写 config.json（永久保存）
       const setLang = (lang) => setLanguage(lang)
@@ -142,21 +196,26 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 切换语音模式：主动按钮激活（抄 ZG2017 设计，不用工具激活）
+      // 切换语音模式：状态由宿主决定（轮询），D3 检查返回 ok，失败重轮询同步宿主真态
+      // 设置页是全局 UI、无会话 props，切换时带最近一次绑定的 sessionId
       const toggleVoice = async () => {
+        const next = !voiceRunning
+        const sessionId = voiceSessionRef.current
         try {
           const res = await fetch('/llm-talk-api/toggle-voice', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ active: !voiceActive }),
+            body: JSON.stringify({ sessionId, active: next }),
           })
-          const result = await res.json()
-          if (result.ok) {
-            setVoiceActive(!voiceActive)
+          const result = await res.json().catch(() => ({}))
+          if (!res.ok || !result.ok) {
+            console.error('[llm-talk] 切换语音模式失败:', result.message || res.status)
           }
         } catch (e) {
           console.error('[llm-talk] 切换语音模式失败:', e.message)
         }
+        // 无论成败都立刻轮询，把按钮态对齐到宿主真态（不本地置位）
+        pollVoiceState()
       }
 
       // 检查环境：调 Host 的 check 命令
@@ -279,18 +338,18 @@ window.__ModuleLoader__.load({
               opacity: checking ? 0.7 : 1,
             },
           }, checking ? T.checkBtnBusy : T.checkBtn),
-          // 语音模式 toggle 按钮（抄 ZG2017 设计，主动按钮激活）
+          // 语音模式 toggle 按钮（抄 ZG2017 设计，主动按钮激活；亮灭由宿主轮询态 voiceRunning 决定）
           h('button', {
             onClick: toggleVoice,
             style: {
               padding: '6px 12px',
-              background: voiceActive ? 'var(--dsw-alias-green)' : 'transparent',
-              color: voiceActive ? 'var(--dsw-alias-accent-text)' : 'var(--dsw-alias-text)',
-              border: voiceActive ? 'none' : '1px solid var(--dsw-alias-border-l2)',
+              background: voiceRunning ? 'var(--dsw-alias-green)' : 'transparent',
+              color: voiceRunning ? 'var(--dsw-alias-accent-text)' : 'var(--dsw-alias-text)',
+              border: voiceRunning ? 'none' : '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '4px',
               cursor: 'pointer',
             },
-          }, voiceActive ? '🎤 语音模式已开' : '🎤 开启语音模式'),
+          }, voiceRunning ? '🎤 语音模式已开' : '🎤 开启语音模式'),
         ),
         // 状态文本
         h('div', { style: { fontSize: '13px', color: status.includes('失败') ? 'var(--dsw-alias-red)' : 'var(--dsw-alias-text-muted)' } }, status),
