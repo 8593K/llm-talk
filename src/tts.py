@@ -1,6 +1,6 @@
 """
 llm-talk TTS 模块：文本合成语音 + 内存播放
-迁移自 dsh-pet-speak，用 Python edge-tts 实现，零外部服务依赖。
+用 Python edge-tts 实现，零外部服务依赖。
 
 核心功能：
 1. edge-tts 合成（晓伊音色，支持 emotion 情绪参数）
@@ -27,7 +27,7 @@ import edge_tts
 # 纯函数层：无状态逻辑，可单独测试
 # ══════════════════════════════════════════════════════════════
 
-# 情绪 → rate/pitch 映射（参考 dsh-pet-speak）
+# 情绪 → rate/pitch 映射
 EMOTION_MAP = {
     "neutral": {"rate": "+0%", "pitch": "+10Hz"},
     "happy": {"rate": "+5%", "pitch": "+15Hz"},
@@ -35,7 +35,7 @@ EMOTION_MAP = {
     "sad": {"rate": "-30%", "pitch": "+0Hz"},
 }
 
-# 桌宠气泡：从哪些日志文件探端口（参考 dsh-pet-speak）
+# 桌宠气泡：从哪些日志文件探端口
 PET_LOG_FILES = [
     os.path.join(os.environ.get("USERPROFILE", ""), ".dsh", "dsh-pet", "logs.txt"),
     os.path.join(os.environ.get("USERPROFILE", ""), ".dsh", "dsh-pet-dshwe", "logs.txt"),
@@ -49,7 +49,7 @@ def get_emotion_params(emotion: str) -> dict:
 
 
 def find_pet_ports() -> list[int]:
-    """从桌宠日志文件探端口（参考 dsh-pet-speak candidatePorts）。"""
+    """从桌宠日志文件探端口。"""
     def extract_port(log_file: str) -> Optional[int]:
         try:
             with open(log_file, 'r', encoding='utf-8') as f:
@@ -270,18 +270,6 @@ def speak(text: str, emotion: str = "neutral") -> bool:
         emotion: 情绪/语气：neutral（默认）/ happy / excited / sad
     """
     return _tts_queue.speak(text, emotion)
-
-
-def speak_blocking(text: str, emotion: str = "neutral", timeout: float = 30.0) -> bool:
-    """
-    把文本合成语音并播放，等待播放完成。
-    返回 True 表示成功，False 表示失败。
-    """
-    try:
-        process_speech(text, emotion)
-        return True
-    except Exception:
-        return False
 
 
 # ══════════════════════════════════════════════════════════════

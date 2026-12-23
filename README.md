@@ -67,7 +67,7 @@ Say "start voice mode" or "open bridge" in your session, and the agent calls the
 
 ### Voice output: `llm_talk_speak`
 
-To make your agent speak, use the `llm_talk_speak` tool instead of `speak_generation`:
+To make your agent speak, use the `llm_talk_speak` tool:
 
 ```
 llm_talk_speak(text="Hello, I am your voice assistant", emotion="happy")
@@ -90,11 +90,20 @@ Configuration is externalized in `config.json`, shared by both JS and Python:
   "speechExe": "",             // Empty = default path (LOCALAPPDATA/Programs/speech.cpp/current/speech.exe)
   "pythonPath": "",            // Empty = auto-find plugin's own .venv
   "language": "zh",            // UI language: zh (Chinese) / en (English), default zh
-  "personaFile": "prompt.md"    // Persona profile file injected into the voice-mode prompt; absolute path, or relative to the plugin directory; default prompt.md; empty = no persona
+  "personaFile": "prompt.md",  // Persona profile file injected into the voice-mode prompt; absolute path, or relative to the plugin directory; default prompt.md; empty = no persona
+  "silenceMs": 2000,           // Silence this many ms after the last speech chunk to split the sentence (default 2s)
+  "minSpeechMs": 300,          // A speech chunk must be at least this many ms to count (default 0.3s)
+  "vadThreshold": 0.01,        // VAD energy threshold; raise to 0.02~0.03 in noisy environments
+  "filterProvider": "basalt",  // Provider for the intermediate LLM filter
+  "filterModel": "Qwen4-35B-A3B", // Model for the intermediate LLM filter (mind the casing)
+  "filterPromptFile": "filter-prompt.md", // Filter prompt file
+  "filterMaxTokens": 300,      // maxTokens for the filter LLM
+  "filterTimeoutMs": 6000,     // Filter LLM timeout (ms); on timeout, fail-open and send the raw text
+  "voicePromptFile": "voice-prompt.md" // Voice system prompt file (dispatch/report/change-mind rules)
 }
 ```
 
-> **Note**: The voice loop does not call an LLM itself — it captures audio, transcribes, and sends the text to your agent's home session via the bridge. The LLM (understanding + reply) runs in the home session, so the model is configured there, not in llm-talk's config.
+> **Note**: After capturing and transcribing, the voice loop runs the text through an **intermediate LLM filter** (basalt, via the host's `/voice/filter`) to summarize it, then sends it over the bridge to the currently bound session. The main LLM (understanding + reply) runs in the bound session, so the main model is configured there, not in llm-talk's config; the filter model is configured in llm-talk's config (`filterProvider`/`filterModel`). If the filter fails, it fails open (sends the raw text) so nothing is lost.
 
 The config in `cordis.patch.yml` overrides `config.json` (priority: cordis > config.json > built-in defaults).
 
@@ -120,9 +129,9 @@ llm-talk/
 ├── icon.svg              # Plugin icon
 ├── locale/               # Multi-language (zh/en)
 ├── src/
-│   ├── index.js          # Main plugin logic (HTTP proxy + tool registration)
+│   ├── index.js          # Main plugin logic (HTTP proxy + tool registration + /voice/filter filter endpoint)
 │   ├── client.js         # Client half (settings-page toggle button)
-│   ├── voice_loop.py     # Voice interaction loop (capture→VAD→STT→bridge)
+│   ├── voice_loop.py     # Voice interaction loop (capture→VAD sentence splitting→STT→filter summary→bridge)
 │   ├── tts.py            # TTS module (edge-tts synthesis + playback)
 │   ├── edge-tts.js       # edge-tts protocol client (Node.js, for llm_talk_speak)
 │   └── edge-drm-v2.js    # edge-tts DRM token generator

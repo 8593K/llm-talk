@@ -1,6 +1,6 @@
 /**
  * edge-tts 协议客户端（精简版）：原生 WebSocket 直连微软 Edge 朗读服务，零 API 成本。
- * 从 dsh-pet-speak 迁移，只留跑起来的核心：
+ * 只留跑起来的核心：
  * WebSocket 直连 + DRM 令牌（Sec-MS-GEC）+ SSML 生成 + MP3 合成。
  *
  * @module llm-talk/edge-tts

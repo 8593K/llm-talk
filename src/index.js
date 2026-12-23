@@ -4,7 +4,7 @@
  * 工具 llm_talk_speak：TTS 合成+播放（edge-tts 晓伊音色，零外部服务依赖）
  * 12-23 重构：纯函数抽到模块顶层，路由表驱动，可变状态收进工厂闭包
  */
-import { spawn } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import { createServer } from 'http'
 import { readFile, writeFile } from 'fs/promises'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
@@ -24,6 +24,7 @@ const DEFAULT_CONFIG = {
   bridgeFile: '',
   exitCommand: '停',
   asrPort: 52000,
+  asrEnabled: true,
   speechExe: '',
   pythonPath: '',
   language: 'zh',
@@ -513,6 +514,25 @@ const proxyRoutes = {
 // 设置页路由表
 // ════════════════════════════════════════════════════════════
 
+// 找监听某端口的进程 pid（netstat -ano 解析）；找不到返回 null
+const findPidByPort = (port) => {
+  try {
+    const out = spawnSync('netstat', ['-ano'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
+    if (out.status !== 0 || !out.stdout) return null
+    for (const line of out.stdout.split('\n')) {
+      const parts = line.trim().split(/\s+/)
+      if (parts.length >= 5 && /LISTENING/i.test(line) && parts[1].endsWith(`:${port}`)) {
+        const pid = Number(parts[parts.length - 1])
+        return Number.isInteger(pid) && pid > 0 ? pid : null
+      }
+    }
+  } catch { /* netstat 失败不拦 */ }
+  return null
+}
+
+// speech.cpp 可执行路径（与 envCheckItems 同口径）
+const speechExePath = (cfg) => cfg.speechExe || join(process.env.LOCALAPPDATA || '', 'Programs', 'speech.cpp', 'current', 'speech.exe')
+
 const settingsRoutes = {
   '/llm-talk-api/check-env': async (_req, res, cfg) => {
     const { installed, missing } = envCheck(cfg)
@@ -555,6 +575,58 @@ const settingsRoutes = {
 
   '/llm-talk-api/get-language': async (_req, res, cfg) => {
     json(res, 200, { ok: true, language: cfg.language || 'zh' })
+  },
+
+  // ASR 状态检测：探 52000 的 /v1/models，200 算跑着（设置页开关显示用）
+  '/llm-talk-api/asr-state': async (_req, res, cfg) => {
+    const port = cfg.asrPort || 52000
+    let running = false
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2000) })
+      running = r.status === 200
+    } catch { /* 没跑 */ }
+    json(res, 200, { ok: true, running, enabled: cfg.asrEnabled !== false, port })
+  },
+
+  // 手动开/关 ASR：关=杀掉在跑的 ASR 进程；开=拉起 speech serve（speech.cpp 可用时）
+  '/llm-talk-api/set-asr-enabled': async (req, res, cfg) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { ok: false, message: 'bad json' })
+    const enabled = value.asrEnabled !== false
+    cfg.asrEnabled = enabled
+    const configPath = join(__dirname_pkg, '..', 'config.json')
+    try {
+      const fileConfig = JSON.parse(await readFile(configPath, 'utf8'))
+      fileConfig.asrEnabled = enabled
+      await writeFile(configPath, JSON.stringify(fileConfig, null, 2), 'utf8')
+    } catch { /* 写不进去也不拦，内存里已经改了 */ }
+    const port = cfg.asrPort || 52000
+    let action = 'none'
+    if (!enabled) {
+      const pid = findPidByPort(port)
+      if (pid) {
+        try {
+          spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 10000, windowsHide: true })
+          action = `killed pid ${pid}`
+        } catch { action = 'kill failed' }
+      } else {
+        action = 'no asr running'
+      }
+    } else {
+      const exe = speechExePath(cfg)
+      if (exe && existsSync(exe)) {
+        const child = spawn(exe, ['serve', 'qwen3-asr-0.6b', '--port', String(port)], { detached: true, stdio: 'ignore', windowsHide: true })
+        child.unref()
+        action = `launched pid ${child.pid}`
+      } else {
+        action = 'speech.cpp not found; will auto-launch on next voice start'
+      }
+    }
+    json(res, 200, { ok: true, asrEnabled: enabled, action })
+  },
+
+  '/llm-talk-api/get-asr-enabled': async (_req, res, cfg) => {
+    json(res, 200, { ok: true, asrEnabled: cfg.asrEnabled !== false })
   },
 
   '/llm-talk-api/state': async (_req, res, _cfg, voice) => {
@@ -624,6 +696,8 @@ const startVoiceChild = (voice, sessionId, cfg, serverPort) => {
       LT_EXIT_COMMAND: cfg.exitCommand,
       LT_LANGUAGE: cfg.language,
       LT_SESSION_ID: sessionId,
+      LT_PARENT_PID: String(process.pid),
+      LT_ASR_ENABLED: cfg.asrEnabled === false ? '0' : '1',
       LT_FILTER_URL: `http://127.0.0.1:${serverPort}/voice/filter`,
       HF_HOME: join(__dirname_pkg, '..', '.cache'),
     },
@@ -674,7 +748,7 @@ export async function apply(ctx, config) {
   // 注册工具 llm_talk
   ctx.tools.register({
     name: 'llm_talk',
-    description: '启动连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回复用户）。一 call 就进语音模式，直到说"停"才退。',
+    description: '启动连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 llm_talk_speak 回复用户）。一 call 就进语音模式，直到说"停"才退。',
     parameters: { type: 'object', properties: {}, required: [] },
     output: {
       schema: {
@@ -699,7 +773,7 @@ export async function apply(ctx, config) {
         ok: 'true',
         message: running
           ? '语音模式已在运行，复用当前语音环（收音→VAD→STT→过滤总结→发桥去当前会话）。'
-          : '已连续语音模式，收音→VAD→STT→过滤总结→发桥去当前会话（当前会话用 speak_generation 回）。说"停"退出。',
+          : '已连续语音模式，收音→VAD→STT→过滤总结→发桥去当前会话（当前会话用 llm_talk_speak 回）。说"停"退出。',
       }
     },
   })
@@ -771,8 +845,9 @@ export async function apply(ctx, config) {
   // cleanup 函数：杀语音进程树 + 关服务器
   const cleanup = () => {
     if (voice.child && !voice.child.killed) {
+      try { voice.child.kill('SIGKILL') } catch { /* 已死 */ }
       try { spawn('taskkill', ['/PID', String(voice.child.pid), '/T', '/F'], { stdio: 'ignore' }) }
-      catch { voice.child.kill() }
+      catch { /* 子进程树兜底 */ }
       voice.child = null
       voice.sessionId = null
     }

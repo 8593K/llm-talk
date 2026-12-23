@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useCallback, useRef } = React
+    const { useState, useEffect, useCallback } = React
 
     // ── 共享 helper ──
 
@@ -144,6 +144,9 @@ window.__ModuleLoader__.load({
         installBtnBusy: '安装中...',
         checkBtn: '检查环境',
         checkBtnBusy: '检查中...',
+        asrLabel: 'ASR 语音转写',
+        asrOn: '开',
+        asrOff: '关',
       },
       en: {
         statusUnchecked: 'Not checked',
@@ -164,6 +167,9 @@ window.__ModuleLoader__.load({
         installBtnBusy: 'Installing...',
         checkBtn: 'Check Environment',
         checkBtnBusy: 'Checking...',
+        asrLabel: 'ASR transcription',
+        asrOn: 'On',
+        asrOff: 'Off',
       },
     }
 
@@ -178,17 +184,7 @@ window.__ModuleLoader__.load({
       const [language, setLanguage] = useState('zh')
       const [saving, setSaving] = useState(false)
       const [saveStatus, setSaveStatus] = useState('')
-      const { running: voiceRunning } = useVoiceState()
-      const voiceSessionRef = useRef(null)
-
-      // 轮询拿到 sessionId 时记下来供 toggle 携带
-      useEffect(() => {
-        if (voiceRunning) {
-          fetchJson('/llm-talk-api/state').then((r) => {
-            if (r?.sessionId) voiceSessionRef.current = r.sessionId
-          }).catch(() => {})
-        }
-      }, [voiceRunning])
+      const [asrRunning, setAsrRunning] = useState(false)
 
       const T = UI_TEXT[language] ?? UI_TEXT.zh
 
@@ -204,14 +200,13 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const toggleVoice = async () => {
+      const toggleAsr = async () => {
+        const next = !asrRunning
+        setAsrRunning(next) // 乐观更新，轮询会纠正
         try {
-          await postJson('/llm-talk-api/toggle-voice', {
-            sessionId: voiceSessionRef.current,
-            active: !voiceRunning,
-          })
+          await postJson('/llm-talk-api/set-asr-enabled', { asrEnabled: next })
         } catch (e) {
-          console.error('[llm-talk] 切换语音模式失败:', e.message)
+          console.error('[llm-talk] 切换 ASR 失败:', e.message)
         }
       }
 
@@ -259,6 +254,18 @@ window.__ModuleLoader__.load({
           .then((r) => { if (r.ok) setLanguage(r.language ?? 'zh') })
           .catch(() => {})
           .finally(() => checkEnv())
+      }, [])
+
+      // ASR 状态检测：3 秒一轮，跑着=开，停了/没启动=关
+      useEffect(() => {
+        const poll = () => {
+          fetchJson('/llm-talk-api/asr-state')
+            .then((r) => { if (r.ok) setAsrRunning(r.running === true) })
+            .catch(() => {})
+        }
+        poll()
+        const t = setInterval(poll, 3000)
+        return () => clearInterval(t)
       }, [])
 
       const allReady = missing.length === 0 && installed.length === 5
@@ -310,30 +317,42 @@ window.__ModuleLoader__.load({
             disabled: checking,
             style: outlineBtn(checking),
           }, checking ? T.checkBtnBusy : T.checkBtn),
-          h('button', {
-            onClick: toggleVoice,
-            style: btnStyle(
-              voiceRunning ? 'var(--dsh-alias-green)' : 'transparent',
-              voiceRunning ? 'var(--dsh-alias-accent-text)' : 'var(--dsh-alias-text)',
-              voiceRunning ? 'none' : '1px solid var(--dsh-alias-border-l2)',
-            ),
-          }, voiceRunning ? '🎤 语音模式已开' : '🎤 开启语音模式'),
         ),
-        // 状态文本
-        h('div', { style: { fontSize: '13px', color: status.includes('失败') ? 'var(--dsh-alias-red)' : 'var(--dsh-alias-text-muted)' } }, status),
-        // 已安装项
-        installed.length > 0 && h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, T.installedLabel),
-          ...installed.map((item, i) =>
-            h('div', { key: i, style: { fontSize: '13px', color: 'var(--dsh-alias-green)', paddingLeft: '8px' } }, '✓ ' + item),
+        // 环境检测文本：固定文本框
+        h('textarea', {
+          readOnly: true,
+          value: [status, ...installed.map((i) => '✓ ' + i), ...missing.map((m) => '• ' + m)].filter(Boolean).join('\n'),
+          style: {
+            width: '100%', minHeight: '150px', boxSizing: 'border-box',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: status.includes('失败') ? 'var(--dsh-alias-red)' : 'var(--dsh-alias-text)',
+            border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px',
+            fontSize: '12px', padding: '6px', resize: 'vertical', fontFamily: 'monospace',
+          },
+        }),
+        // ASR 滑动开关（检测器：跑着=开，停了/没启动=关；点一下手动开/关）
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('span', { style: { fontSize: '13px', color: 'var(--dsh-alias-text)' } }, T.asrLabel),
+          h('div', {
+            onClick: toggleAsr,
+            role: 'switch',
+            'aria-checked': asrRunning,
+            style: {
+              width: '40px', height: '22px', borderRadius: '11px', flexShrink: 0,
+              background: asrRunning ? 'var(--dsh-alias-green)' : 'var(--dsw-alias-bg-layer-2)',
+              border: asrRunning ? 'none' : '1px solid var(--dsw-alias-border-l2)',
+              position: 'relative', cursor: 'pointer', transition: 'background 0.2s',
+            },
+          },
+            h('div', {
+              style: {
+                width: '16px', height: '16px', borderRadius: '50%', background: '#fff',
+                position: 'absolute', top: '2px', left: asrRunning ? '20px' : '3px',
+                transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
+              },
+            }),
           ),
-        ),
-        // 缺失项
-        missing.length > 0 && h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, T.missingLabel),
-          ...missing.map((item, i) =>
-            h('div', { key: i, style: { fontSize: '13px', color: 'var(--dsh-alias-red)', paddingLeft: '8px' } }, '• ' + item),
-          ),
+          h('span', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, asrRunning ? T.asrOn : T.asrOff),
         ),
       )
     }

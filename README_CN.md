@@ -69,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 ### 语音输出：`llm_talk_speak`
 
-让代理说话用 `llm_talk_speak` 工具，不是 `speak_generation`：
+让代理说话用 `llm_talk_speak` 工具：
 
 ```
 llm_talk_speak(text="你好，我是你的语音助手", emotion="happy")

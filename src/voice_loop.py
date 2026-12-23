@@ -1,7 +1,7 @@
 """
 llm-talk 语音交互循环
 12-21 策略反转：脚本只管 收音→VAD→STT，转写经桥发去家会话，
-家会话收话用 speak_generation 回复用户。脚本不调 LLM、不做 TTS。
+家会话收话用 llm_talk_speak 回复用户。脚本不调 LLM、不做 TTS。
 12-22 STT 换 speech.cpp qwen3-asr-0.6b：HTTP 调服务转写，本地不再养模型。
 12-23 切句+过滤：距最后一个说话块满 2s 切句，切好的句进 asyncio.Queue 由单 worker
 串行处理（ASR→中间 LLM 过滤总结→发桥），不再用 _transcription_done 单标志。
@@ -201,9 +201,11 @@ def build_gui_config(cfg: dict) -> GUIConfig:
 _cfg = load_config()
 AUDIO_CFG = build_audio_config(_cfg)
 ASR_CFG = build_asr_config(_cfg)
+# 12-23 ASR 开关：设置页可关（LT_ASR_ENABLED=0）；关了就不拉起/绑定 ASR 服务
+ASR_ENABLED = os.getenv('LT_ASR_ENABLED', '1') != '0'
 GUI_CFG = build_gui_config(_cfg)
 
-# ── 桥（index.js 传过来）：STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回 ──
+# ── 桥（index.js 传过来）：STT 转写经桥发去当前会话（不是家会话），当前会话用 llm_talk_speak 回 ──
 # 留空 = 用 DSH_HOME/worlds 下的默认桥（相对路径，不写死绝对路径）
 BRIDGE_FILE = os.getenv('LT_BRIDGE_FILE') or _cfg.get('bridgeFile') or os.path.join(
     os.getenv('DSH_HOME', os.path.join(os.path.expanduser('~'), '.dsh')),
@@ -266,7 +268,7 @@ def load_voice_prompt() -> str:
 
 
 def send_to_home(text: Optional[str], action: str = 'say'):
-    """STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回复用户。
+    """STT 转写经桥发去当前会话（不是家会话），当前会话用 llm_talk_speak 回复用户。
     每次读 bridge.json 拿最新 origin/sayPath/token（token 重载会变）；发失败只记日志，不拦语音环。
     12-23 修：桥的 sayPath 是固定路由（/dsh-world/worlds/<名>/bridge/say），
     不能拼 /say/{sessionId}——会话 id 放 body 的 sessionId 字段，桥自己认。
@@ -340,6 +342,52 @@ def launch_asr() -> subprocess.Popen:
     )
 
 
+def find_pid_by_port(port: int) -> Optional[int]:
+    """找监听某端口的进程 pid（netstat -ano 解析）；找不到返回 None。
+    用于绑定本来就在跑的 ASR：记下 pid，语音环退出时才能一起杀掉。"""
+    try:
+        out = subprocess.run(
+            ['netstat', '-ano'], capture_output=True, text=True, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        ).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and 'LISTENING' in line.upper() and parts[1].endswith(f':{port}'):
+            try:
+                return int(parts[-1])
+            except ValueError:
+                continue
+    return None
+
+
+def pid_alive(pid: int) -> bool:
+    """探进程活没活。Windows 用 OpenProcess+GetExitCodeProcess
+    （os.kill(pid, 0) 在 Windows 上会直接 TerminateProcess，不能用来探活）；
+    POSIX 用信号 0。探测本身出错时当活着，避免误杀。"""
+    if pid <= 0:
+        return False
+    try:
+        if os.name == 'nt':
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        else:
+            os.kill(pid, 0)
+            return True
+    except Exception:
+        return True
+
+
 def segments_to_wav(segments: list) -> bytes:
     """把音频块列表拼成 wav 字节流（float32 → 16bit PCM）。"""
     audio = np.concatenate(segments).flatten()
@@ -353,28 +401,13 @@ def segments_to_wav(segments: list) -> bytes:
     return buf.getvalue()
 
 
-def transcribe_audio(wav_bytes: bytes) -> str:
-    """HTTP 调 qwen3-asr 服务转写（阻塞 HTTP 放线程里跑）。"""
-    def _post():
-        r = httpx.post(
-            ASR_CFG.url,
-            files={'file': ('utterance.wav', wav_bytes, 'audio/wav')},
-            data={'language': ASR_CFG.language, 'prompt': ASR_CFG.prompt},
-            timeout=30,
-        )
-        r.raise_for_status()
-        return r.json().get('text', '')
-
-    return asyncio.run(asyncio.to_thread(_post)).strip()
-
-
 # ══════════════════════════════════════════════════════════════
 # 4. VoiceLoop：持状态 + 编排管线
 # ══════════════════════════════════════════════════════════════
 
 
 class VoiceLoop:
-    """连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回复用户）
+    """连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 llm_talk_speak 回复用户）
     12-22 加 GUI 按钮控制录音：按了才开始录，再按停"""
 
     def __init__(self):
@@ -390,6 +423,8 @@ class VoiceLoop:
         self._record_btn = None
         # 我们拉起的 ASR 进程（None = 本来就在跑，不管它生命周期）
         self._asr_proc = None
+        # 12-23 绑定到的外部 ASR 进程 pid（本来就在跑时记下，退出时一起杀）
+        self._asr_bound_pid = None
         # 12-23 切句缓冲状态：_utt=当前句音频块，_speech_blocks/_silence_blocks=VAD 计数
         self._utt = []
         self._speech_blocks = 0
@@ -497,6 +532,27 @@ class VoiceLoop:
         self._exit_signal = True
         log("[llm-talk] 用户点击退出按钮")
 
+    def _start_parent_watchdog(self):
+        """12-23 父进程（DSH host）看门狗：父进程死了语音环自己退，
+        不依赖 DSH 怎么退——优雅关闭、taskkill /F 强杀（desktop-restart
+        插件的兜底路径）、崩溃都覆盖。看门狗线程只往热键队列塞 'exit'，
+        走既有跨线程安全路径（exit_app → 主循环 break → stop_asr）。"""
+        parent_pid = int(os.getenv('LT_PARENT_PID') or 0)
+        if parent_pid <= 0:
+            log("[llm-talk] 未收到 LT_PARENT_PID，父进程看门狗未启动")
+            return
+
+        def _watch():
+            while not self._exit_signal:
+                if not pid_alive(parent_pid):
+                    log(f"[llm-talk] 父进程 {parent_pid} 已退出，语音环自动收工")
+                    self._hotkey_queue.put('exit')
+                    return
+                time.sleep(2)
+
+        threading.Thread(target=_watch, daemon=True, name="llm-talk-parent-watchdog").start()
+        log(f"[llm-talk] 父进程看门狗已启动（盯 pid={parent_pid}，2s 一轮）")
+
     def toggle_recording(self):
         """切换录音状态"""
         self._recording = not self._recording
@@ -602,9 +658,15 @@ class VoiceLoop:
     # ── ASR 服务生命周期（启动探测拉起，退出关掉）──
     async def ensure_asr(self):
         """启动前探 52000：没活就自动拉起 speech serve，等到能服务为止。
-        返回我们拉起的 Popen 句柄（退出时要关掉）；本来就在跑则返回 None（不动它）。"""
+        返回我们拉起的 Popen 句柄；本来就在跑则绑定它（记 pid，退出时一起杀）。
+        设置里关了 ASR（LT_ASR_ENABLED=0）就跳过，不拉起也不绑定。"""
+        if not ASR_ENABLED:
+            log("[llm-talk] 设置里关了 ASR，跳过 ASR 服务（转写不可用）")
+            return None
         if is_asr_alive():
-            log(f"[llm-talk] ASR 服务已在跑（{ASR_CFG.port}），不重复拉")
+            bound = find_pid_by_port(ASR_CFG.port)
+            log(f"[llm-talk] ASR 服务已在跑（{ASR_CFG.port}，pid={bound}），绑定它，退出时一起杀")
+            self._asr_bound_pid = bound
             return None
         log(f"[llm-talk] ASR 服务没跑，自动拉起 speech serve qwen3-asr-0.6b --port {ASR_CFG.port}")
         self._status_label.config(text=GUI_CFG.text['asr_starting'])
@@ -628,7 +690,10 @@ class VoiceLoop:
         return proc
 
     def stop_asr(self):
-        """语音环退出时关掉我们自己拉起的 ASR 进程（本来就在跑的不关）。"""
+        """语音环退出时把 ASR 进程一起杀掉：我们拉起的直接 terminate；
+        绑定来的外部进程（本来就在跑）用 taskkill 按 pid 杀。"""
+        if not ASR_ENABLED:
+            return
         if self._asr_proc is not None:
             try:
                 self._asr_proc.terminate()
@@ -636,6 +701,17 @@ class VoiceLoop:
             except Exception as e:
                 log(f"[llm-talk] 关闭 ASR 服务失败: {e}")
             self._asr_proc = None
+        elif self._asr_bound_pid:
+            try:
+                subprocess.run(
+                    ['taskkill', '/PID', str(self._asr_bound_pid), '/T', '/F'],
+                    capture_output=True, timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+                )
+                log(f"[llm-talk] 绑定的 ASR 服务已关闭（pid={self._asr_bound_pid}）")
+            except Exception as e:
+                log(f"[llm-talk] 关闭绑定 ASR 服务失败: {e}")
+            self._asr_bound_pid = None
 
     # ── 收音环：sounddevice 回调把音频块塞进队列 ──
     def audio_callback(self, indata, frames, time, status):
@@ -671,6 +747,9 @@ class VoiceLoop:
     async def run(self):
         # 设置 GUI 窗口
         self.setup_gui()
+
+        # 12-23 父进程看门狗：DSH 怎么退（优雅/强杀/崩溃）语音环都跟着收工
+        self._start_parent_watchdog()
 
         # 12-23 串行处理：切好的句进 _pending，单个 worker 串行消费（转写→过滤→发桥）
         self._pending = asyncio.Queue()
