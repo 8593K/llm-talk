@@ -152,16 +152,8 @@ if (-not $bridgeDefault) {
 if (Test-Path $bridgeDefault) {
     $ok += "bridge.json 已就位（$bridgeDefault）"
 } else {
-    Write-Host "  bridge.json 没找到，自动创建..."
-    $bridgeDir = Split-Path -Parent $bridgeDefault
-    New-Item -ItemType Directory -Path $bridgeDir -Force | Out-Null
-    # 创建默认桥配置（家会话用 speak_generation 回话）
-    $bridgeConfig = @{
-        origin = "http://127.0.0.1:54680"
-        sayPath = "/api/say"
-    } | ConvertTo-Json
-    Set-Content -Path $bridgeDefault -Value $bridgeConfig -Encoding UTF8
-    $ok += "bridge.json 自动创建完成（$bridgeDefault）"
+    # dsh-world 桥不再是前置条件；没找到不自动创建（插件没有桥也能跑，比如走云端 LLM 接口）
+    Write-Host "  bridge.json 没找到（dsh-world 桥可选，插件没有它也能跑）" -ForegroundColor DarkGray
 }
 
 # ── 4. 装进 DSH ──

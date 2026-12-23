@@ -283,6 +283,35 @@ const synth = async (text, rate, pitch) => {
   return buf
 }
 
+// 本地 Matcha-TTS 合成（调 Python 脚本 matcha_tts.py，sherpa-onnx + matcha-icefall-zh-baker）
+// 返回 MP3 字节（脚本内部合成 WAV 再转 MP3，与 edge-tts 输出格式对齐，播放链路不用改）
+const synthMatcha = async (text) => {
+  const scriptPath = join(__dirname_pkg, 'matcha_tts.py')
+  const pythonPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'python.exe')
+  const result = spawnSync(pythonPath, [scriptPath, text], {
+    encoding: 'buffer',
+    timeout: 60000,
+    windowsHide: true,
+    maxBuffer: 50 * 1024 * 1024,
+  })
+  if (result.error) throw new Error('Matcha-TTS 调用失败: ' + result.error.message)
+  if (result.status !== 0) {
+    const err = result.stderr?.toString('utf8').trim() || 'exit ' + result.status
+    throw new Error('Matcha-TTS 合成失败: ' + err)
+  }
+  if (!result.stdout?.length) throw new Error('Matcha-TTS 合成结果为空')
+  return result.stdout
+}
+
+// TTS 引擎选择：'edge' | 'matcha'，默认 edge；语音环启动时按测速结果定
+let currentTtsEngine = 'edge'
+
+// 按当前引擎合成（统一入口，test-tts 路由和 speak 队列都走这里）
+const synthByEngine = async (engine, text, rate, pitch) => {
+  if (engine === 'matcha') return synthMatcha(text)
+  return synth(text, rate, pitch)
+}
+
 // 环境检查项（声明式）
 const envCheckItems = (cfg) => [
   { label: 'Python 虚拟环境（.venv）', path: join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe') },
@@ -329,7 +358,7 @@ const createSpeakQueue = () => {
         const item = queue.shift()
         current = item.norm
         try {
-          const buf = await synth(item.text, item.rate, item.pitch)
+          const buf = await synthByEngine(currentTtsEngine, item.text, item.rate, item.pitch)
           const { started, done } = playBase64(buf.toString('base64'))
           started.then(() => bubblePet(item.text, item.rate)).catch(() => {})
           await done
@@ -629,6 +658,22 @@ const settingsRoutes = {
     json(res, 200, { ok: true, asrEnabled: cfg.asrEnabled !== false })
   },
 
+  // TTS 测试：用指定引擎合成并播放一句样例
+  '/llm-talk-api/test-tts': async (req, res, cfg) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { ok: false, message: 'bad json' })
+    const engine = value.engine === 'matcha' ? 'matcha' : 'edge'
+    const sampleText = '你好，这是语音测试。'
+    try {
+      const buf = await synthByEngine(engine, sampleText, '+0%', '+10Hz')
+      const { done } = playBase64(buf.toString('base64'))
+      await done
+      json(res, 200, { ok: true, engine })
+    } catch (e) {
+      json(res, 500, { ok: false, message: e.message })
+    }
+  },
+
   '/llm-talk-api/state': async (_req, res, _cfg, voice) => {
     const running = !!(voice.child && !voice.child.killed)
     json(res, 200, { ok: true, running, sessionId: running ? voice.sessionId : null })
@@ -687,8 +732,26 @@ const notifyHome = async (cfg, text, sessionId, action = 'say') => {
 // 语音子进程启动
 // ════════════════════════════════════════════════════════════
 
+// 测 edge-tts 合成速度：返回毫秒，用来定 TTS 引擎
+const testEdgeTtsSpeed = async () => {
+  const start = Date.now()
+  await synth('测试', '+0%', '+10Hz')
+  return Date.now() - start
+}
+
 const startVoiceChild = (voice, sessionId, cfg, serverPort) => {
   voice.sessionId = sessionId
+  // 语音环启动后测 edge-tts 速度定 TTS 引擎（≤4s edge-tts，>4s matcha，下次启动重测）
+  void (async () => {
+    try {
+      const ms = await testEdgeTtsSpeed()
+      currentTtsEngine = ms <= 4000 ? 'edge' : 'matcha'
+      console.log(`[llm-talk] edge-tts 合成耗时 ${ms}ms，TTS 引擎选定: ${currentTtsEngine}`)
+    } catch (e) {
+      console.error('[llm-talk] edge-tts 测速失败，默认 edge:', e.message)
+      currentTtsEngine = 'edge'
+    }
+  })()
   const child = spawn(cfg.pythonPath, [join(__dirname_pkg, 'voice_loop.py')], {
     env: {
       ...process.env,

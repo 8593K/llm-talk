@@ -3,3 +3,4 @@ sounddevice
 httpx
 pynput
 edge-tts
+sherpa-onnx

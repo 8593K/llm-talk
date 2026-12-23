@@ -713,6 +713,36 @@ class VoiceLoop:
                 log(f"[llm-talk] 关闭绑定 ASR 服务失败: {e}")
             self._asr_bound_pid = None
 
+    async def asr_watchdog(self):
+        """12-23 ASR 自动重启：语音环跑着的时候 ASR 被关了（比如设置页手动关），
+        2 秒内发现就把 speech serve 拉回来，转写不断。拉起失败下一轮再试。"""
+        if not ASR_ENABLED:
+            return
+        while not self._exit_signal:
+            await asyncio.sleep(2)
+            if self._exit_signal:
+                break
+            if is_asr_alive():
+                continue
+            log("[llm-talk] ASR 服务没在跑（可能被手动关了），自动拉回")
+            try:
+                proc = launch_asr()
+            except Exception as e:
+                log(f"[llm-talk] 拉回 ASR 失败: {e}，2 秒后重试")
+                continue
+            # 等它就绪：模型加载要几秒到几十秒，轮询探测，最多 60 秒
+            for _ in range(60):
+                await asyncio.sleep(1)
+                if self._exit_signal:
+                    return
+                if is_asr_alive():
+                    log(f"[llm-talk] ASR 服务已拉回（pid={proc.pid}）")
+                    self._asr_proc = proc  # 退出时跟着杀
+                    break
+            else:
+                log("[llm-talk] 拉回 ASR 超时，下一轮再试")
+                self._asr_proc = proc
+
     # ── 收音环：sounddevice 回调把音频块塞进队列 ──
     def audio_callback(self, indata, frames, time, status):
         if status:
@@ -757,6 +787,10 @@ class VoiceLoop:
 
         # ASR 服务生命周期：启动前先探测，没活就拉起来
         self._asr_proc = await self.ensure_asr()
+
+        # 12-23 ASR 自动重启：跑着的时候被关了 2 秒内拉回来
+        if ASR_ENABLED:
+            asyncio.create_task(self.asr_watchdog())
 
         stream = sd.InputStream(
             samplerate=AUDIO_CFG.sample_rate,

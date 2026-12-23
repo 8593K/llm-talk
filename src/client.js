@@ -61,8 +61,17 @@ window.__ModuleLoader__.load({
       btnStyle(
         'transparent',
         'var(--dsh-alias-text)',
-        '1px solid var(--dsh-alias-border-l2)',
+        '1px solid var(--dsw-alias-border-l2)',
         { opacity: disabled ? 0.7 : 1, cursor: disabled ? 'not-allowed' : 'pointer' },
+      )
+
+    // TTS 测试按钮：背景填充 + 清晰边框，横排等宽（背景/边框变量用 dsw 前缀，跟 ASR 开关、文本框一致）
+    const ttsBtnStyle = (disabled) =>
+      btnStyle(
+        'var(--dsw-alias-bg-layer-2)',
+        'var(--dsh-alias-text)',
+        '1px solid var(--dsw-alias-border-l2)',
+        { opacity: disabled ? 0.6 : 1, cursor: disabled ? 'not-allowed' : 'pointer', flex: '1' },
       )
 
     // 声波条图标
@@ -147,6 +156,13 @@ window.__ModuleLoader__.load({
         asrLabel: 'ASR 语音转写',
         asrOn: '开',
         asrOff: '关',
+        ttsTestLabel: 'TTS 音色测试',
+        ttsEdgeBtn: '测 edge-tts（云端）',
+        ttsEdgeBusy: 'edge-tts 测试中...',
+        ttsMatchaBtn: '测本地 Matcha',
+        ttsMatchaBusy: '本地 Matcha 测试中...',
+        ttsHint: '按上方按钮测试是否可执行语音输出，默认走 edge-tts，如合成超时会自动切换 matcha-tts',
+        envSectionTitle: '环境',
       },
       en: {
         statusUnchecked: 'Not checked',
@@ -170,6 +186,13 @@ window.__ModuleLoader__.load({
         asrLabel: 'ASR transcription',
         asrOn: 'On',
         asrOff: 'Off',
+        ttsTestLabel: 'TTS voice test',
+        ttsEdgeBtn: 'Test edge-tts (cloud)',
+        ttsEdgeBusy: 'Testing edge-tts...',
+        ttsMatchaBtn: 'Test local Matcha',
+        ttsMatchaBusy: 'Testing local Matcha...',
+        ttsHint: 'Tap a button above to test voice output. Defaults to edge-tts; falls back to matcha-tts on timeout.',
+        envSectionTitle: 'Environment',
       },
     }
 
@@ -185,6 +208,7 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false)
       const [saveStatus, setSaveStatus] = useState('')
       const [asrRunning, setAsrRunning] = useState(false)
+      const [ttsTesting, setTtsTesting] = useState(null) // 'edge' | 'matcha' | null
 
       const T = UI_TEXT[language] ?? UI_TEXT.zh
 
@@ -207,6 +231,17 @@ window.__ModuleLoader__.load({
           await postJson('/llm-talk-api/set-asr-enabled', { asrEnabled: next })
         } catch (e) {
           console.error('[llm-talk] 切换 ASR 失败:', e.message)
+        }
+      }
+
+      const testTts = async (engine) => {
+        setTtsTesting(engine)
+        try {
+          await postJson('/llm-talk-api/test-tts', { engine })
+        } catch (e) {
+          console.error('[llm-talk] TTS 测试失败:', e.message)
+        } finally {
+          setTtsTesting(null)
         }
       }
 
@@ -270,8 +305,19 @@ window.__ModuleLoader__.load({
 
       const allReady = missing.length === 0 && installed.length === 5
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '8px 0' } },
-        // 语言选择
+      // 大框样式（学桌宠「全局开关」的圆角外框）
+      const sectionBox = {
+        border: '1px solid var(--dsw-alias-border-l2)',
+        borderRadius: '8px',
+        padding: '12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+      }
+      const sectionTitle = { fontSize: '13px', color: 'var(--dsh-alias-text)', fontWeight: '600' }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px', padding: '8px 0' } },
+        // 语言选择（框外，置顶）
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
           h('span', { style: { fontSize: '13px', color: 'var(--dsw-alias-text-muted)' } }, 'Language:'),
           h('select', {
@@ -305,54 +351,75 @@ window.__ModuleLoader__.load({
           }, saving ? T.saving : T.save),
           saveStatus && h('span', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, saveStatus),
         ),
-        // 按钮行
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-          h('button', {
-            onClick: runSetup,
-            disabled: installing || allReady,
-            style: accentBtn(installing || allReady),
-          }, installing ? T.installBtnBusy : T.installBtn),
-          h('button', {
-            onClick: checkEnv,
-            disabled: checking,
-            style: outlineBtn(checking),
-          }, checking ? T.checkBtnBusy : T.checkBtn),
-        ),
-        // 环境检测文本：固定文本框
-        h('textarea', {
-          readOnly: true,
-          value: [status, ...installed.map((i) => '✓ ' + i), ...missing.map((m) => '• ' + m)].filter(Boolean).join('\n'),
-          style: {
-            width: '100%', minHeight: '150px', boxSizing: 'border-box',
-            background: 'var(--dsw-alias-bg-layer-2)',
-            color: status.includes('失败') ? 'var(--dsh-alias-red)' : 'var(--dsh-alias-text)',
-            border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px',
-            fontSize: '12px', padding: '6px', resize: 'vertical', fontFamily: 'monospace',
-          },
-        }),
-        // ASR 滑动开关（检测器：跑着=开，停了/没启动=关；点一下手动开/关）
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-          h('span', { style: { fontSize: '13px', color: 'var(--dsh-alias-text)' } }, T.asrLabel),
-          h('div', {
-            onClick: toggleAsr,
-            role: 'switch',
-            'aria-checked': asrRunning,
-            style: {
-              width: '40px', height: '22px', borderRadius: '11px', flexShrink: 0,
-              background: asrRunning ? 'var(--dsh-alias-green)' : 'var(--dsw-alias-bg-layer-2)',
-              border: asrRunning ? 'none' : '1px solid var(--dsw-alias-border-l2)',
-              position: 'relative', cursor: 'pointer', transition: 'background 0.2s',
-            },
-          },
-            h('div', {
-              style: {
-                width: '16px', height: '16px', borderRadius: '50%', background: '#fff',
-                position: 'absolute', top: '2px', left: asrRunning ? '20px' : '3px',
-                transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
-              },
-            }),
+        // 环境大框：安装/检查按钮 + 检测文本 + ASR 开关
+        h('div', { style: sectionBox },
+          h('span', { style: sectionTitle }, T.envSectionTitle),
+          // 按钮行
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('button', {
+              onClick: runSetup,
+              disabled: installing || allReady,
+              style: accentBtn(installing || allReady),
+            }, installing ? T.installBtnBusy : T.installBtn),
+            h('button', {
+              onClick: checkEnv,
+              disabled: checking,
+              style: outlineBtn(checking),
+            }, checking ? T.checkBtnBusy : T.checkBtn),
           ),
-          h('span', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, asrRunning ? T.asrOn : T.asrOff),
+          // 环境检测文本：固定文本框
+          h('textarea', {
+            readOnly: true,
+            value: [status, ...installed.map((i) => '✓ ' + i), ...missing.map((m) => '• ' + m)].filter(Boolean).join('\n'),
+            style: {
+              width: '100%', minHeight: '150px', boxSizing: 'border-box',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              color: status.includes('失败') ? 'var(--dsh-alias-red)' : 'var(--dsh-alias-text)',
+              border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '4px',
+              fontSize: '12px', padding: '6px', resize: 'vertical', fontFamily: 'monospace',
+            },
+          }),
+          // ASR 滑动开关（检测器：跑着=开，停了/没启动=关；点一下手动开/关）
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('span', { style: { fontSize: '13px', color: 'var(--dsh-alias-text)' } }, T.asrLabel),
+            h('div', {
+              onClick: toggleAsr,
+              role: 'switch',
+              'aria-checked': asrRunning,
+              style: {
+                width: '40px', height: '22px', borderRadius: '11px', flexShrink: 0,
+                background: asrRunning ? 'var(--dsh-alias-green)' : 'var(--dsw-alias-bg-layer-2)',
+                border: asrRunning ? 'none' : '1px solid var(--dsw-alias-border-l2)',
+                position: 'relative', cursor: 'pointer', transition: 'background 0.2s',
+              },
+            },
+              h('div', {
+                style: {
+                  width: '16px', height: '16px', borderRadius: '50%', background: '#fff',
+                  position: 'absolute', top: '2px', left: asrRunning ? '20px' : '3px',
+                  transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
+                },
+              }),
+            ),
+            h('span', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)' } }, asrRunning ? T.asrOn : T.asrOff),
+          ),
+        ),
+        // 音色测试大框：TTS 标签 + 两按钮横排 + 提示词在下
+        h('div', { style: sectionBox },
+          h('span', { style: sectionTitle }, T.ttsTestLabel),
+          h('div', { style: { display: 'flex', flexDirection: 'row', gap: '8px' } },
+            h('button', {
+              onClick: () => testTts('edge'),
+              disabled: ttsTesting !== null,
+              style: ttsBtnStyle(ttsTesting !== null && ttsTesting !== 'edge'),
+            }, ttsTesting === 'edge' ? T.ttsEdgeBusy : T.ttsEdgeBtn),
+            h('button', {
+              onClick: () => testTts('matcha'),
+              disabled: ttsTesting !== null,
+              style: ttsBtnStyle(ttsTesting !== null && ttsTesting !== 'matcha'),
+            }, ttsTesting === 'matcha' ? T.ttsMatchaBusy : T.ttsMatchaBtn),
+          ),
+          h('span', { style: { fontSize: '12px', color: 'var(--dsh-alias-text-muted)', lineHeight: '1.4' } }, T.ttsHint),
         ),
       )
     }

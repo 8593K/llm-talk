@@ -9,7 +9,7 @@ DeepSeek Harness 的连续语音对话插件——用嘴巴跟你的 AI 代理�
 llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能进语音模式——插件收音、转写、把文字送到代理的会话里。代理用 `llm_talk_speak` 带声音回你。
 
 - **连续语音模式**——一 call 就进语音模式；按 F9 切录音，F10 退出，或者说「停」
-- **语音输出**——用 `llm_talk_speak` 让代理说话（edge-tts，零外部依赖）
+- **语音输出**——用 `llm_talk_speak` 让代理说话（edge-tts，零外部依赖；edge-tts 超时自动切 Matcha-TTS 本地合成）
 - **全局热键**——pynput 监听 F9/F10，窗口在后台也生效
 - **ASR 自管**——启动探测 52000 端口；没跑就自动拉起 speech.cpp，退出时关掉
 - **人设档案**——`prompt.md` 人设文件注入语音模式提示词（config 的 `personaFile` 可配）
@@ -24,7 +24,7 @@ llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能
 | 收音 | `sounddevice`（本地麦克风） | 浏览器 Web Speech API |
 | 静音断句 | 本地 VAD | — |
 | 语音转文字 | **speech.cpp** 本地 ASR（`qwen3-asr-0.6b`，52000 端口） | 云端 Whisper / Groq / DashScope |
-| 理解 + 回话 | 经 dsh-world 桥送到代理的家会话 | 云端 LLM 接口 |
+| 理解 + 回话 | 经桥送到**当前会话**（当前会话负责理解+回话；dsh-world 桥可兼容，也可走云端 LLM 接口） | 云端 LLM 接口 |
 | 文字转语音 | **`llm_talk_speak`**（edge-tts，内置） | 云端 TTS（Edge 在线、OpenAI 等） |
 
 - **零成本**——不用 API key、不按次计费；ASR 模型下载一次就在本机跑
@@ -37,8 +37,9 @@ llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能
 
 1. **DeepSeek Harness**——插件跑在 DSH 里，借它内置的 LLM 通道
 2. **speech.cpp ASR 服务**——`speech serve qwen3-asr-0.6b --port 52000`（或者让插件自动拉起）
-3. **dsh-world 桥**——`~/.dsh/worlds/default/` 下的 `bridge.json`（或者在 config 里指路）
-4. **管理员权限**——全局热键要管理员权限跑 DSH（不然 pynput 收不到按键）
+3. **管理员权限**——全局热键要管理员权限跑 DSH（不然 pynput 收不到按键）
+
+> dsh-world 桥不再是前置条件：插件没有它也能跑（比如走云端 LLM 接口）；检测到没有 dsh-world 时**不会**自动帮你生成桥。
 
 ## 安装
 
@@ -46,8 +47,8 @@ llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能
 ```
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
-这一条命令全搞定：建 `.venv`、装依赖、检查 speech.cpp 和 dsh-world 桥、把插件复制进 DSH projects。
-缺什么会提示你（speech.exe 放 `%LOCALAPPDATA%\Programs\speech.cpp\current\`，bridge.json 在 `~/.dsh/worlds/default/`）。
+这一条命令全搞定：建 `.venv`、装依赖、检查 speech.cpp、把插件复制进 DSH projects。
+缺什么会提示你（speech.exe 放 `%LOCALAPPDATA%\Programs\speech.cpp\current\`）。dsh-world 桥可选，没找到也不会自动创建。
 
 **手动安装**：
 1. 把插件目录复制到你的 DSH projects 目录（例如 `<你的DSH>/projects/llm-talk`）
@@ -89,6 +90,7 @@ llm_talk_speak(text="你好，我是你的语音助手", emotion="happy")
   "bridgeFile": "myworld",      // 世界名 → DSH_HOME/worlds/<name>/bridge.json；留空 = 默认桥；也支持相对/绝对路径
   "exitCommand": "停",         // 退出命令
   "asrPort": 52000,            // ASR 服务端口
+  "asrEnabled": true,          // ASR 开关（设置页可开关，切换时自动写入）
   "speechExe": "",             // 留空 = 默认路径（LOCALAPPDATA/Programs/speech.cpp/current/speech.exe）
   "pythonPath": "",            // 留空 = 自动找插件自己的 .venv
   "language": "zh",            // 界面语言：zh（中文）/ en（英文），默认中文
@@ -105,9 +107,11 @@ llm_talk_speak(text="你好，我是你的语音助手", emotion="happy")
 }
 ```
 
-> **注意**：语音环收音、转写后，**经中间 LLM（basalt，走宿主 `/voice/filter`）过滤总结，再发桥**送到当前绑定的会话。主 LLM（理解+回话）跑在绑定会话里，所以主模型在会话那边配；过滤模型在 llm-talk 的 config 里配（`filterProvider`/`filterModel`）。过滤失败会 fail-open（原文直送），不丢话。
+> **注意**：语音环收音、转写后，**经中间 LLM（basalt，走宿主 `/voice/filter`）过滤总结，再发桥**送到**当前会话**（不是家会话）。主 LLM（理解+回话）跑在当前会话里，所以主模型在会话那边配；过滤模型在 llm-talk 的 config 里配（`filterProvider`/`filterModel`）。过滤失败会 fail-open（原文直送），不丢话。
 
 `cordis.patch.yml` 里的配置覆盖 `config.json`（优先级：cordis > config.json > 内置默认）。
+
+> **Matcha-TTS 模型**：edge-tts 超时兜底的 Matcha-TTS 本地合成需要模型文件放 `models/matcha/`——`model-steps-3.onnx`、`vocos-22khz-univ.onnx`、`lexicon.txt`、`tokens.txt`（可选 `phone.fst`/`date.fst`/`number.fst` 做文本正则）。
 
 ## 语言切换
 
@@ -133,8 +137,9 @@ llm-talk/
 ├── src/
 │   ├── index.js          # 插件主逻辑（HTTP 代理 + 工具注册 + /voice/filter 过滤端点）
 │   ├── client.js         # Client 半边（设置页按钮，状态由宿主 /state 轮询决定）
-│   ├── voice_loop.py     # 语音交互循环（收音→VAD 切句→STT→过滤总结→发桥）
+│   ├── voice_loop.py     # 语音交互循环（收音→VAD 切句→STT→过滤总结→发桥去当前会话）
 │   ├── tts.py            # TTS 模块（edge-tts 合成 + 播放）
+│   ├── matcha_tts.py     # Matcha-TTS 本地合成（sherpa-onnx，edge-tts 超时兜底）
 │   ├── edge-tts.js       # edge-tts 协议客户端（Node.js，供 llm_talk_speak 用）
 │   └── edge-drm-v2.js    # edge-tts DRM 令牌生成器
 └── scripts/
@@ -146,14 +151,14 @@ llm-talk/
 
 ## 依赖
 
-- **Python**：`numpy`、`sounddevice`、`httpx`、`pynput`、`edge-tts`
+- **Python**：`numpy`、`sounddevice`、`httpx`、`pynput`、`edge-tts`、`sherpa-onnx`（Matcha-TTS 本地合成）
 - **Node.js**：`ws`（edge-tts WebSocket 用，llm_talk_speak 内置）
-- **外部服务**：speech.cpp ASR（52000 端口）、dsh-world 桥（bridge.json）
+- **外部服务**：speech.cpp ASR（52000 端口）、dsh-world 桥（bridge.json，可兼容/可选）
 
 ## 注意
 
 - 语音环的 LLM 走 DSH 内置 llm 服务（用你配好的通道，不用单独填 key）
-- 插件起一个本地 OpenAI 兼容代理；`voice_loop.py` 指向它，代理转发到 `ctx.llm.stream`
+- 插件另起一个本地 OpenAI 兼容代理（`/v1/chat/completions`）供外部客户端调 DSH 的 LLM；语音环本身经桥发当前会话，不走这个代理
 - 全局热键要管理员权限跑 DSH（不然 pynput 收不到按键）
 - ASR 服务自管：启动探测 52000，没跑就自动拉起，退出时关掉
 - 无黑框：用 pythonw.exe 起，日志落盘 voice_loop.log
