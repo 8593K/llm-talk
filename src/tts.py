@@ -7,6 +7,8 @@ llm-talk TTS 模块：文本合成语音 + 内存播放
 2. 内存播放（sounddevice，零落盘）
 3. 串行队列 + 同句去重（同一句话已在队列就跳过）
 4. 可选：桌宠气泡同步（从 dsh-pet logs.txt 探端口）
+
+12-23 重构：函数式风格，纯函数抽离，减少可变状态
 """
 import asyncio
 import json
@@ -17,8 +19,13 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
+from dataclasses import dataclass
 
 import edge_tts
+
+# ══════════════════════════════════════════════════════════════
+# 纯函数层：无状态逻辑，可单独测试
+# ══════════════════════════════════════════════════════════════
 
 # 情绪 → rate/pitch 映射（参考 dsh-pet-speak）
 EMOTION_MAP = {
@@ -36,54 +43,151 @@ PET_LOG_FILES = [
 PET_ID = "main"  # 桌宠 ID
 
 
-def _find_pet_ports() -> list[int]:
+def get_emotion_params(emotion: str) -> dict:
+    """获取情绪参数，找不到就落回 neutral。"""
+    return EMOTION_MAP.get(emotion, EMOTION_MAP["neutral"])
+
+
+def find_pet_ports() -> list[int]:
     """从桌宠日志文件探端口（参考 dsh-pet-speak candidatePorts）。"""
-    ports = []
-    for log_file in PET_LOG_FILES:
+    def extract_port(log_file: str) -> Optional[int]:
         try:
             with open(log_file, 'r', encoding='utf-8') as f:
                 text = f.read()
-            # 匹配 "desktop helper started (config: http://127.0.0.1:PORT/"
             hits = re.findall(r'desktop helper started \(config: http://127\.0\.0\.1:(\d+)/', text)
-            if hits:
-                port = int(hits[-1])
-                if port and port not in ports:
-                    ports.append(port)
-        except:
-            continue
-    return ports
+            return int(hits[-1]) if hits else None
+        except Exception:
+            return None
+
+    return [port for port in map(extract_port, PET_LOG_FILES) if port]
 
 
-def _bubble_pet(text: str, rate: str):
+def calculate_bubble_duration(text: str, rate: str) -> int:
+    """计算气泡时长：语速越快气泡越短。"""
+    rate_num = float(re.sub(r'[+%]', '', rate)) / 100 if rate else 0
+    return min(30000, round((2000 + len(text) * 200) / (1 + rate_num)))
+
+
+def bubble_pet(text: str, rate: str):
     """桌宠气泡同步（可选，失败不影响出声）。"""
-    ports = _find_pet_ports()
+    ports = find_pet_ports()
     if not ports:
         return
 
-    # 气泡时长按情绪语速缩放：语速越快气泡越短
-    rate_num = float(re.sub(r'[+%]', '', rate)) / 100 if rate else 0
-    duration = min(30000, round((2000 + len(text) * 200) / (1 + rate_num)))
+    duration = calculate_bubble_duration(text, rate)
+    url_template = f"http://127.0.0.1:{{}}/dsh-pet-7340/broadcast?pet={PET_ID}&surface=desktop"
 
     for port in ports:
         try:
             import httpx
-            url = f"http://127.0.0.1:{port}/dsh-pet-7340/broadcast?pet={PET_ID}&surface=desktop"
             resp = httpx.post(
-                url,
+                url_template.format(port),
                 json={"text": text, "duration": duration},
                 timeout=3.0,
             )
             resp.json()
             return  # 弹出去了，不再试下一个端口
-        except:
+        except Exception:
             continue
 
+
+def synthesize_audio(text: str, emotion: str) -> bytes:
+    """edge-tts 合成音频字节（加 [pause:300ms] 前缀让开口更自然）。"""
+    em = get_emotion_params(emotion)
+
+    async def _synthesize():
+        communicate = edge_tts.Communicate(
+            text="[pause:300ms]" + text,
+            voice="zh-CN-XiaoyiNeural",
+            rate=em["rate"],
+            pitch=em["pitch"],
+        )
+        audio_chunks = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_chunks.append(chunk["data"])
+        return b"".join(audio_chunks) if audio_chunks else None
+
+    audio_bytes = asyncio.run(_synthesize())
+    if not audio_bytes:
+        raise RuntimeError("edge-tts 合成结果为空")
+    return audio_bytes
+
+
+def play_audio_powershell(audio_bytes: bytes):
+    """用 PowerShell MediaPlayer 播放音频字节（写临时 mp3，播完删）。"""
+    with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as f:
+        f.write(audio_bytes)
+        mp3_path = f.name
+
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Open([uri]'{mp3_path}')
+$deadline = (Get-Date).AddSeconds(20)
+while (-not $p.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 100 }}
+$p.Play()
+if ($p.NaturalDuration.HasTimeSpan) {{
+    Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 800)
+}} else {{
+    Start-Sleep -Seconds 5
+}}
+$p.Close()
+Remove-Item '{mp3_path}' -Force
+"""
+
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True,
+            timeout=30,
+        )
+    except Exception:
+        try:
+            os.unlink(mp3_path)
+        except Exception:
+            pass
+
+
+def process_speech(text: str, emotion: str):
+    """处理单句语音：合成 + 播放 + 气泡同步。"""
+    # 合成音频
+    audio_bytes = synthesize_audio(text, emotion)
+
+    # 播放启动的同时弹气泡（声音和文字同步）
+    em = get_emotion_params(emotion)
+    threading.Thread(
+        target=bubble_pet,
+        args=(text, em["rate"]),
+        daemon=True,
+    ).start()
+
+    # 播放音频
+    play_audio_powershell(audio_bytes)
+
+
+# ══════════════════════════════════════════════════════════════
+# 数据类：TTS 队列项
+# ══════════════════════════════════════════════════════════════
+
+@dataclass
+class TTSItem:
+    """TTS 队列项：归一化文本 + 原始文本 + 情绪。"""
+    norm: str
+    text: str
+    emotion: str
+
+
+# ══════════════════════════════════════════════════════════════
+# TTS 队列：串行处理，同句去重
+# ══════════════════════════════════════════════════════════════
 
 class TTSQueue:
     """TTS 串行队列：合成+播放，同句去重，即发即忘。"""
 
     def __init__(self):
-        self._queue: list[dict] = []
+        self._queue: list[TTSItem] = []
         self._current: Optional[str] = None
         self._pumping = False
         self._lock = threading.Lock()
@@ -95,7 +199,7 @@ class TTSQueue:
     def _is_pending(self, norm: str) -> bool:
         """检查这句话是否已在队列中（包括正在播的）。"""
         with self._lock:
-            pending = [self._current] + [item["norm"] for item in self._queue]
+            pending = [self._current] + [item.norm for item in self._queue]
             return norm in [p for p in pending if p]
 
     def speak(self, text: str, emotion: str = "neutral") -> bool:
@@ -113,11 +217,7 @@ class TTSQueue:
 
         # 加入队列
         with self._lock:
-            self._queue.append({
-                "norm": norm,
-                "text": norm,
-                "emotion": emotion,
-            })
+            self._queue.append(TTSItem(norm=norm, text=norm, emotion=emotion))
 
         # 启动队列泵
         self._pump()
@@ -138,11 +238,11 @@ class TTSQueue:
                         self._current = None
                         break
                     item = self._queue.pop(0)
-                    self._current = item["norm"]
+                    self._current = item.norm
 
                 # 合成+播放（阻塞）
                 try:
-                    asyncio.run(self._synthesize_and_play(item["text"], item["emotion"]))
+                    process_speech(item.text, item.emotion)
                 except Exception as e:
                     # 失败只记日志，队列不断
                     print(f"[llm-talk TTS] 合成/播放失败: {e}")
@@ -152,81 +252,11 @@ class TTSQueue:
 
         threading.Thread(target=pump_worker, daemon=True).start()
 
-    async def _synthesize_and_play(self, text: str, emotion: str):
-        """edge-tts 合成 + sounddevice 播放。"""
-        em = EMOTION_MAP.get(emotion, EMOTION_MAP["neutral"])
 
-        # edge-tts 合成（加 [pause:300ms] 前缀让开口更自然）
-        # 注意：edge-tts 的 rate/pitch 格式是 "+0%" / "+10Hz"
-        communicate = edge_tts.Communicate(
-            text="[pause:300ms]" + text,
-            voice="zh-CN-XiaoyiNeural",
-            rate=em["rate"],
-            pitch=em["pitch"],
-        )
+# ══════════════════════════════════════════════════════════════
+# 全局单例 + 公共接口
+# ══════════════════════════════════════════════════════════════
 
-        # 收集音频字节
-        audio_chunks = []
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_chunks.append(chunk["data"])
-
-        if not audio_chunks:
-            raise RuntimeError("edge-tts 合成结果为空")
-
-        audio_bytes = b"".join(audio_chunks)
-
-        # 播放启动的同时弹气泡（声音和文字同步）
-        threading.Thread(
-            target=_bubble_pet,
-            args=(text, em["rate"]),
-            daemon=True,
-        ).start()
-
-        # 用 sounddevice 播放（内存，零落盘）
-        # edge-tts 输出 mp3，需要解码
-        # 方案：写临时 mp3，用 sounddevice 播放（需要先解码）
-        # 简化方案：用 PowerShell MediaPlayer 播放（已验证可行）
-        self._play_with_powershell(audio_bytes)
-
-    def _play_with_powershell(self, audio_bytes: bytes):
-        """用 PowerShell MediaPlayer 播放音频字节（写临时 mp3，播完删）。"""
-        with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as f:
-            f.write(audio_bytes)
-            mp3_path = f.name
-
-        ps_script = f"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationCore
-$p = New-Object System.Windows.Media.MediaPlayer
-$p.Open([uri]'{mp3_path}')
-$deadline = (Get-Date).AddSeconds(20)
-while (-not $p.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 100 }}
-$p.Play()
-if ($p.NaturalDuration.HasTimeSpan) {{
-    Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 800)
-}} else {{
-    Start-Sleep -Seconds 5
-}}
-$p.Close()
-Remove-Item '{mp3_path}' -Force
-"""
-
-        try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-                capture_output=True,
-                timeout=30,
-            )
-        except:
-            # 清理临时文件
-            try:
-                os.unlink(mp3_path)
-            except:
-                pass
-
-
-# 全局单例
 _tts_queue = TTSQueue()
 
 
@@ -248,13 +278,16 @@ def speak_blocking(text: str, emotion: str = "neutral", timeout: float = 30.0) -
     返回 True 表示成功，False 表示失败。
     """
     try:
-        asyncio.run(_tts_queue._synthesize_and_play(text, emotion))
+        process_speech(text, emotion)
         return True
-    except:
+    except Exception:
         return False
 
 
-# CLI 入口：python tts.py <text> [emotion]
+# ══════════════════════════════════════════════════════════════
+# CLI 入口
+# ══════════════════════════════════════════════════════════════
+
 if __name__ == "__main__":
     import sys
 

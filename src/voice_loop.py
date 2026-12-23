@@ -6,6 +6,8 @@ llm-talk 语音交互循环
 12-23 切句+过滤：距最后一个说话块满 2s 切句，切好的句进 asyncio.Queue 由单 worker
 串行处理（ASR→中间 LLM 过滤总结→发桥），不再用 _transcription_done 单标志。
 
+12-23 重构：函数式风格，纯函数抽离，数据类封装配置和状态，减少可变状态
+
 结构（12-21 重构，三层）：
   1. 运行环境：监控窗 / UTF-8 / 落盘日志
   2. 配置：env 变量 + 常量（桥 / 退出指令 / 音频 / VAD / 过滤）
@@ -23,6 +25,8 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
+from typing import Optional
 
 # ══════════════════════════════════════════════════════════════
 # 1. 运行环境：监控窗 / UTF-8 / 落盘日志
@@ -76,13 +80,78 @@ import httpx
 import wave
 
 # ══════════════════════════════════════════════════════════════
-# 2. 配置：env 变量 + 常量
+# 2. 配置：数据类封装
 # ══════════════════════════════════════════════════════════════
+
+@dataclass
+class AudioConfig:
+    """音频配置：采样率、声道、VAD 参数。"""
+    sample_rate: int = 16000
+    channels: int = 1
+    block_seconds: float = 0.1  # 每块 0.1s（blocksize=1600），切句块数换算才确定
+    vad_threshold: float = 0.01
+    silence_ms: int = 2000
+    min_speech_ms: int = 300
+    tail_keep_blocks: int = 2  # 切句时保留的尾部静音块数
+    max_utterance_blocks: int = 600  # 单句硬上限（60s）
+
+    @property
+    def silence_blocks(self) -> int:
+        return max(1, round(self.silence_ms / 1000.0 / self.block_seconds))
+
+    @property
+    def min_speech_blocks(self) -> int:
+        return max(1, round(self.min_speech_ms / 1000.0 / self.block_seconds))
+
+
+@dataclass
+class ASRConfig:
+    """ASR 服务配置。"""
+    port: int = 52000
+    language: str = 'auto'
+    prompt: str = '语音助手'
+    exe_path: str = ''
+
+    @property
+    def url(self) -> str:
+        return f'http://127.0.0.1:{self.port}/v1/audio/transcriptions'
+
+
+@dataclass
+class GUIConfig:
+    """GUI 配置：按语言切换文本。"""
+    language: str = 'zh'
+
+    @property
+    def text(self) -> dict:
+        return {
+            'zh': {
+                'title': 'LLM Talk · 语音监控',
+                'status': 'F9 切录音，F10 退出',
+                'start': '开始录音',
+                'stop': '停止录音',
+                'exit': '退出',
+                'recording': '正在录音...',
+                'paused': '录音已暂停',
+                'asr_starting': '正在拉起 ASR 服务...',
+            },
+            'en': {
+                'title': 'LLM Talk · Voice Monitor',
+                'status': 'F9 to record, F10 to exit',
+                'start': 'Start Recording',
+                'stop': 'Stop Recording',
+                'exit': 'Exit',
+                'recording': 'Recording...',
+                'paused': 'Recording paused',
+                'asr_starting': 'Starting ASR service...',
+            },
+        }[self.language]
+
 
 # ── 配置外置：从 config.json 读默认值，环境变量覆盖（12-22 方案 A：配置外置）──
 import json as _json_cfg
 
-def _load_config():
+def load_config() -> dict:
     """读插件根目录的 config.json，留空字段用默认值。"""
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config.json')
     try:
@@ -97,7 +166,42 @@ def _load_config():
             'speechExe': '',
         }
 
-_cfg = _load_config()
+
+def build_audio_config(cfg: dict) -> AudioConfig:
+    """从配置字典构建音频配置。"""
+    return AudioConfig(
+        vad_threshold=float(os.getenv('LT_VAD_THRESHOLD') or cfg.get('vadThreshold') or 0.01),
+        silence_ms=int(os.getenv('LT_SILENCE_MS') or cfg.get('silenceMs') or 2000),
+        min_speech_ms=int(os.getenv('LT_MIN_SPEECH_MS') or cfg.get('minSpeechMs') or 300),
+    )
+
+
+def build_asr_config(cfg: dict) -> ASRConfig:
+    """从配置字典构建 ASR 配置。"""
+    return ASRConfig(
+        port=int(os.getenv('LT_ASR_PORT') or cfg.get('asrPort', 52000)),
+        language=os.getenv('LT_ASR_LANGUAGE', 'auto'),
+        prompt=os.getenv('LT_ASR_PROMPT', '语音助手'),
+        exe_path=os.getenv('LT_SPEECH_EXE') or cfg.get('speechExe') or os.path.join(
+            os.getenv('LOCALAPPDATA', os.path.expanduser('~')),
+            'Programs', 'speech.cpp', 'current', 'speech.exe'
+        ),
+    )
+
+
+def build_gui_config(cfg: dict) -> GUIConfig:
+    """从配置字典构建 GUI 配置。"""
+    language = (os.getenv('LT_LANGUAGE') or cfg.get('language') or 'zh').lower()
+    if language not in ('zh', 'en'):
+        language = 'zh'
+    return GUIConfig(language=language)
+
+
+# ── 全局配置实例 ──
+_cfg = load_config()
+AUDIO_CFG = build_audio_config(_cfg)
+ASR_CFG = build_asr_config(_cfg)
+GUI_CFG = build_gui_config(_cfg)
 
 # ── 桥（index.js 传过来）：STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回 ──
 # 留空 = 用 DSH_HOME/worlds 下的默认桥（相对路径，不写死绝对路径）
@@ -117,76 +221,18 @@ EXIT_COMMAND = os.getenv('LT_EXIT_COMMAND') or _cfg.get('exitCommand', '停')
 FILTER_URL = os.getenv('LT_FILTER_URL', '').strip()
 FILTER_TIMEOUT = float(os.getenv('LT_FILTER_TIMEOUT_MS') or _cfg.get('filterTimeoutMs') or 6000) / 1000.0
 
-# ── 语言（设置页 Language 选项，小窗和设置页面跟着切）──
-# 留空 = 中文
-LANGUAGE = (os.getenv('LT_LANGUAGE') or _cfg.get('language') or 'zh').lower()
-if LANGUAGE not in ('zh', 'en'):
-    LANGUAGE = 'zh'
-
-# 小窗 GUI 文本：按语言切换
-GUI_TEXT = {
-    'zh': {
-        'title': 'LLM Talk · 语音监控',
-        'status': 'F9 切录音，F10 退出',
-        'start': '开始录音',
-        'stop': '停止录音',
-        'exit': '退出',
-        'recording': '正在录音...',
-        'paused': '录音已暂停',
-        'asr_starting': '正在拉起 ASR 服务...',
-    },
-    'en': {
-        'title': 'LLM Talk · Voice Monitor',
-        'status': 'F9 to record, F10 to exit',
-        'start': 'Start Recording',
-        'stop': 'Stop Recording',
-        'exit': 'Exit',
-        'recording': 'Recording...',
-        'paused': 'Recording paused',
-        'asr_starting': 'Starting ASR service...',
-    },
-}[LANGUAGE]
-
-# ── 音频 / VAD ──
-SAMPLE_RATE = 16000
-CHANNELS = 1
-BLOCK_SECONDS = 0.1  # 每块 0.1s（blocksize=1600），切句块数换算才确定
-VAD_THRESHOLD = float(os.getenv('LT_VAD_THRESHOLD') or _cfg.get('vadThreshold') or 0.01)
-# 12-23 治刷屏：距最后一个说话块满配置毫秒静音就切句（默认 2s），
-# 且句子里至少配置毫秒人声（默认 0.3s）才触发——不然换个气就截一句，桥被刷屏
-SILENCE_MS = int(os.getenv('LT_SILENCE_MS') or _cfg.get('silenceMs') or 2000)
-MIN_SPEECH_MS = int(os.getenv('LT_MIN_SPEECH_MS') or _cfg.get('minSpeechMs') or 300)
-SILENCE_BLOCKS = max(1, round(SILENCE_MS / 1000.0 / BLOCK_SECONDS))
-MIN_SPEECH_BLOCKS = max(1, round(MIN_SPEECH_MS / 1000.0 / BLOCK_SECONDS))
-TAIL_KEEP_BLOCKS = 2  # 切句时保留的尾部静音块数（留住语句自然收尾）
-MAX_UTTERANCE_BLOCKS = 600  # 12-23 单句硬上限（60s）：防止一直说不停把单句撑到无限长
-
-# ── STT：speech.cpp qwen3-asr 服务（speech serve qwen3-asr-0.6b --port 52000）──
-# language auto = 让模型自己认语言；prompt = 喂给模型的名字/术语，转写时按它写
-ASR_PORT = int(os.getenv('LT_ASR_PORT') or _cfg.get('asrPort', 52000))
-ASR_URL = os.getenv('LT_ASR_URL', f'http://127.0.0.1:{ASR_PORT}/v1/audio/transcriptions')
-ASR_LANGUAGE = os.getenv('LT_ASR_LANGUAGE', 'auto')
-ASR_PROMPT = os.getenv('LT_ASR_PROMPT', '语音助手')
-
-# ── ASR 服务生命周期（启动探测拉起，退出关掉）──
-# speechExe 留空 = 用默认路径（相对 DSH_HOME 或系统路径）
-SPEECH_EXE = os.getenv('LT_SPEECH_EXE') or _cfg.get('speechExe') or os.path.join(
-    os.getenv('LOCALAPPDATA', os.path.expanduser('~')),
-    'Programs', 'speech.cpp', 'current', 'speech.exe'
-)
-
 # ── 声线路由保留：家会话回话时若要声线标签，这里扩展 ──
-VOICE_TAG_RE = re.compile(r"<voice:([a-zA-Z0-9_\u4e00-\u9fa5]+)>")
+VOICE_TAG_RE = re.compile(r"<voice:([a-zA-Z0-9_一-龥]+)>")
 
 log(f"桥配置: {BRIDGE_FILE} exit={EXIT_COMMAND}")
-log(f"STT 配置: {ASR_URL} language={ASR_LANGUAGE} prompt={ASR_PROMPT}")
+log(f"STT 配置: {ASR_CFG.url} language={ASR_CFG.language} prompt={ASR_CFG.prompt}")
 
 # ══════════════════════════════════════════════════════════════
 # 3. 纯函数层：无状态逻辑，修 bug 只看单个函数
 # ══════════════════════════════════════════════════════════════
 
 
-def is_exit_command(text):
+def is_exit_command(text: str) -> bool:
     """退出指令判定（12-23 收窄）：整句等于退出指令，或退出指令后仅跟语气词。
     "停""停一下""停吧""停了"退出；"停下来想想""先别停"不误触。"""
     normalized = re.sub(r'[\s。，、！？；：,.!?;:～~…·]+', '', text or '')
@@ -197,7 +243,14 @@ def is_exit_command(text):
     return bool(re.fullmatch(rf'{cmd}(一下|吧|啊|了)?', normalized))
 
 
-def load_voice_prompt():
+def clean_markdown(line: str) -> str:
+    """去掉 markdown 标记：# 标题前缀、**加粗**。"""
+    line = re.sub(r'^#+\s*', '', line)  # 去 # 标题
+    line = re.sub(r'\*\*(.+?)\*\*', r'\1', line)  # 去 **加粗**
+    return line
+
+
+def load_voice_prompt() -> str:
     """读 voice-prompt.md 完整内容，去掉 markdown 标记，返回纯文本。
     12-23 改：发桥时 prompt 用完整内容（不被简化），让助手知道全部指令。"""
     prompt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'voice-prompt.md')
@@ -205,21 +258,14 @@ def load_voice_prompt():
         with open(prompt_path, 'r', encoding='utf-8') as f:
             lines = f.readlines()
         # 去 markdown：# 标题前缀、**加粗**、空行
-        cleaned = []
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            line = re.sub(r'^#+\s*', '', line)  # 去 # 标题
-            line = re.sub(r'\*\*(.+?)\*\*', r'\1', line)  # 去 **加粗**
-            cleaned.append(line)
+        cleaned = [clean_markdown(line.strip()) for line in lines if line.strip()]
         return '\n'.join(cleaned)
     except Exception:
         # 读不到就落回内置短 prompt
         return "语音对话模式\n你现在在语音对话模式（回复会被朗读）。\n回复风格：简短口语化，不用 markdown，1-2 短句（约 40-60 中文字），用用户的语言回复。"
 
 
-def send_to_home(text, action='say'):
+def send_to_home(text: Optional[str], action: str = 'say'):
     """STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回复用户。
     每次读 bridge.json 拿最新 origin/sayPath/token（token 重载会变）；发失败只记日志，不拦语音环。
     12-23 修：桥的 sayPath 是固定路由（/dsh-world/worlds/<名>/bridge/say），
@@ -253,7 +299,7 @@ def send_to_home(text, action='say'):
         log(f"[llm-talk] 发当前会话失败（不影响语音）: {e}")
 
 
-async def filter_transcript(text):
+async def filter_transcript(text: str) -> tuple[bool, str, str]:
     """12-23 中间 LLM 过滤：调宿主 /voice/filter（basalt），判转写有无有效信息 + 压缩摘要。
     没配 FILTER_URL、超时、解析失败都 fail-open：原文直送，不丢主人说的话。
     阻塞 HTTP 放线程里跑，不卡事件循环。返回 (useful, summary, reason)。"""
@@ -277,21 +323,49 @@ async def filter_transcript(text):
 
 
 # ── ASR 服务生命周期辅助（启动探测拉起，退出关掉）──
-def _asr_alive():
+def is_asr_alive() -> bool:
     """探 ASR 活没活：HTTP GET /v1/models，200 算活（speech.cpp 就绪才绑端口）。"""
     try:
-        r = httpx.get(f"http://127.0.0.1:{ASR_PORT}/v1/models", timeout=2)
+        r = httpx.get(f"http://127.0.0.1:{ASR_CFG.port}/v1/models", timeout=2)
         return r.status_code == 200
     except Exception:
         return False
 
 
-def _launch_asr():
+def launch_asr() -> subprocess.Popen:
     """拉起 speech serve qwen3-asr-0.6b --port 52000，不弹额外黑窗，返回 Popen 句柄。"""
     return subprocess.Popen(
-        [SPEECH_EXE, "serve", "qwen3-asr-0.6b", "--port", str(ASR_PORT)],
+        [ASR_CFG.exe_path, "serve", "qwen3-asr-0.6b", "--port", str(ASR_CFG.port)],
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
+
+
+def segments_to_wav(segments: list) -> bytes:
+    """把音频块列表拼成 wav 字节流（float32 → 16bit PCM）。"""
+    audio = np.concatenate(segments).flatten()
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(AUDIO_CFG.sample_rate)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def transcribe_audio(wav_bytes: bytes) -> str:
+    """HTTP 调 qwen3-asr 服务转写（阻塞 HTTP 放线程里跑）。"""
+    def _post():
+        r = httpx.post(
+            ASR_CFG.url,
+            files={'file': ('utterance.wav', wav_bytes, 'audio/wav')},
+            data={'language': ASR_CFG.language, 'prompt': ASR_CFG.prompt},
+            timeout=30,
+        )
+        r.raise_for_status()
+        return r.json().get('text', '')
+
+    return asyncio.run(asyncio.to_thread(_post)).strip()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -330,7 +404,7 @@ class VoiceLoop:
     def setup_gui(self):
         """创建 GUI 窗口，带录音按钮（按了开始录，再按停）"""
         self._root = tk.Tk()
-        self._root.title(GUI_TEXT['title'])
+        self._root.title(GUI_CFG.text['title'])
         self._root.geometry("300x150")
         self._root.resizable(False, False)
         # 点 X 关小窗口也要走退出流程（设退出信号→主循环 break→关 ASR），
@@ -338,13 +412,13 @@ class VoiceLoop:
         self._root.protocol("WM_DELETE_WINDOW", self.exit_app)
 
         # 状态标签
-        self._status_label = tk.Label(self._root, text=GUI_TEXT['status'], font=("Arial", 12))
+        self._status_label = tk.Label(self._root, text=GUI_CFG.text['status'], font=("Arial", 12))
         self._status_label.pack(pady=10)
 
         # 录音按钮
         self._record_btn = tk.Button(
             self._root,
-            text=GUI_TEXT['start'],
+            text=GUI_CFG.text['start'],
             font=("Arial", 14),
             bg="#4CAF50",
             fg="white",
@@ -354,16 +428,16 @@ class VoiceLoop:
 
         # 12-23 改回 F9 切换：初始即暂停态（绿按钮「开始录音」+ 状态提示按 F9 开始）
         if self._recording:
-            self._record_btn.config(text=GUI_TEXT['stop'], bg="#f44336")
-            self._status_label.config(text=GUI_TEXT['recording'])
+            self._record_btn.config(text=GUI_CFG.text['stop'], bg="#f44336")
+            self._status_label.config(text=GUI_CFG.text['recording'])
         else:
-            self._record_btn.config(text=GUI_TEXT['start'], bg="#4CAF50")
-            self._status_label.config(text=GUI_TEXT['status'])
+            self._record_btn.config(text=GUI_CFG.text['start'], bg="#4CAF50")
+            self._status_label.config(text=GUI_CFG.text['status'])
 
         # 退出按钮
         tk.Button(
             self._root,
-            text=GUI_TEXT['exit'],
+            text=GUI_CFG.text['exit'],
             font=("Arial", 10),
             command=self.exit_app
         ).pack(pady=5)
@@ -428,12 +502,12 @@ class VoiceLoop:
         self._recording = not self._recording
         if self._recording:
             self._reset_utterance()  # 恢复录音时从干净缓冲起新句，不混入暂停前的残留
-            self._record_btn.config(text=GUI_TEXT['stop'], bg="#f44336")
-            self._status_label.config(text=GUI_TEXT['recording'])
+            self._record_btn.config(text=GUI_CFG.text['stop'], bg="#f44336")
+            self._status_label.config(text=GUI_CFG.text['recording'])
             log("[llm-talk] 开始录音")
         else:
-            self._record_btn.config(text=GUI_TEXT['start'], bg="#4CAF50")
-            self._status_label.config(text=GUI_TEXT['paused'])
+            self._record_btn.config(text=GUI_CFG.text['start'], bg="#4CAF50")
+            self._status_label.config(text=GUI_CFG.text['paused'])
             log("[llm-talk] 录音已暂停")
             # flush 交给主循环 else 分支做（先把队列尾块收进缓冲再发，见 run()）
 
@@ -458,20 +532,20 @@ class VoiceLoop:
         else:
             self._silence_blocks += 1
         # 12-23 单句硬上限：太长（60s）就强制切，防一直说不停把单句撑到无限长
-        if len(self._utt) >= MAX_UTTERANCE_BLOCKS:
+        if len(self._utt) >= AUDIO_CFG.max_utterance_blocks:
             self._cut_utterance(force=True)
         # 距最后一个说话块满静音（SILENCE_BLOCKS 块）且句内人声够（MIN_SPEECH_BLOCKS 块）→ 切句
-        elif self._speech_blocks >= MIN_SPEECH_BLOCKS and self._silence_blocks >= SILENCE_BLOCKS:
-            self._cut_utterance(tail_blocks=TAIL_KEEP_BLOCKS)
+        elif self._speech_blocks >= AUDIO_CFG.min_speech_blocks and self._silence_blocks >= AUDIO_CFG.silence_blocks:
+            self._cut_utterance(tail_blocks=AUDIO_CFG.tail_keep_blocks)
         # 12-23 静音够但人声不够（太短不算一句）→ 丢缓冲，防缓冲被纯静音拖到无限长
-        elif self._silence_blocks >= SILENCE_BLOCKS and self._speech_blocks < MIN_SPEECH_BLOCKS:
+        elif self._silence_blocks >= AUDIO_CFG.silence_blocks and self._speech_blocks < AUDIO_CFG.min_speech_blocks:
             self._reset_utterance()
 
     def _cut_utterance(self, tail_blocks=0, force=False):
         """切当前句：人声不够就只清缓冲不发；force=True（暂停 flush）全带走，
         否则裁掉多余尾部静音只留 tail_blocks 块。切好的句进 _pending 队列。
         返回是否切了一句。"""
-        if not self._utt or self._speech_blocks < MIN_SPEECH_BLOCKS:
+        if not self._utt or self._speech_blocks < AUDIO_CFG.min_speech_blocks:
             self._reset_utterance()
             return False
         if force:
@@ -529,28 +603,28 @@ class VoiceLoop:
     async def ensure_asr(self):
         """启动前探 52000：没活就自动拉起 speech serve，等到能服务为止。
         返回我们拉起的 Popen 句柄（退出时要关掉）；本来就在跑则返回 None（不动它）。"""
-        if _asr_alive():
-            log(f"[llm-talk] ASR 服务已在跑（{ASR_PORT}），不重复拉")
+        if is_asr_alive():
+            log(f"[llm-talk] ASR 服务已在跑（{ASR_CFG.port}），不重复拉")
             return None
-        log(f"[llm-talk] ASR 服务没跑，自动拉起 speech serve qwen3-asr-0.6b --port {ASR_PORT}")
-        self._status_label.config(text=GUI_TEXT['asr_starting'])
+        log(f"[llm-talk] ASR 服务没跑，自动拉起 speech serve qwen3-asr-0.6b --port {ASR_CFG.port}")
+        self._status_label.config(text=GUI_CFG.text['asr_starting'])
         self._root.update()
         try:
-            proc = _launch_asr()
+            proc = launch_asr()
         except Exception as e:
             log(f"[llm-talk] 拉起 ASR 服务失败: {e}，语音环继续但转写不可用")
-            self._status_label.config(text=GUI_TEXT['status'])
+            self._status_label.config(text=GUI_CFG.text['status'])
             return None
         # 等它就绪：模型加载要几秒到几十秒，轮询探测，最多等 60 秒
         for _ in range(60):
             await asyncio.sleep(1)
             self._root.update()  # 等待期间保持 GUI 响应
-            if _asr_alive():
+            if is_asr_alive():
                 log(f"[llm-talk] ASR 服务就绪（pid={proc.pid}）")
-                self._status_label.config(text=GUI_TEXT['status'])
+                self._status_label.config(text=GUI_CFG.text['status'])
                 return proc
         log(f"[llm-talk] ASR 服务拉起超时（pid={proc.pid}），语音环继续但转写可能失败")
-        self._status_label.config(text=GUI_TEXT['status'])
+        self._status_label.config(text=GUI_CFG.text['status'])
         return proc
 
     def stop_asr(self):
@@ -572,30 +646,20 @@ class VoiceLoop:
             self.audio_queue.put(indata.copy())
 
     # ── VAD 环：能量检测判是不是说话 ──
-    def is_speech(self, audio_block):
+    def is_speech(self, audio_block) -> bool:
         rms = np.sqrt(np.mean(audio_block ** 2))
-        return rms > VAD_THRESHOLD
+        return rms > AUDIO_CFG.vad_threshold
 
     # ── STT 环：把切好的句子拼成 wav，HTTP 调 qwen3-asr 服务转写 ──
-    async def transcribe(self, audio_segments):
-        audio = np.concatenate(audio_segments).flatten()
-        # float32 → 16bit PCM，包成 wav 字节流（服务收 multipart 的 file 字段）
-        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
-        buf = io.BytesIO()
-        with wave.open(buf, 'wb') as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(SAMPLE_RATE)
-            w.writeframes(pcm.tobytes())
-        wav_bytes = buf.getvalue()
-
+    async def transcribe(self, audio_segments) -> str:
+        wav_bytes = segments_to_wav(audio_segments)
         # 阻塞 HTTP 放线程里跑，别卡事件循环——卡了 TTS 播放任务就排队延迟，
         # 用户听到的是上一句的回复迟到出声
         def _post():
             r = httpx.post(
-                ASR_URL,
+                ASR_CFG.url,
                 files={'file': ('utterance.wav', wav_bytes, 'audio/wav')},
-                data={'language': ASR_LANGUAGE, 'prompt': ASR_PROMPT},
+                data={'language': ASR_CFG.language, 'prompt': ASR_CFG.prompt},
                 timeout=30,
             )
             r.raise_for_status()
@@ -616,9 +680,9 @@ class VoiceLoop:
         self._asr_proc = await self.ensure_asr()
 
         stream = sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=CHANNELS,
-            blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),  # 0.1s 一块，切句块数换算才确定
+            samplerate=AUDIO_CFG.sample_rate,
+            channels=AUDIO_CFG.channels,
+            blocksize=int(AUDIO_CFG.sample_rate * AUDIO_CFG.block_seconds),  # 0.1s 一块，切句块数换算才确定
             callback=self.audio_callback,
         )
         log(f"[llm-talk] 连续语音模式启动（F9 切录音，F10 退出）")
