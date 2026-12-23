@@ -4,6 +4,9 @@
 
 $ErrorActionPreference = "Stop"
 
+# 落盘日志：把脚本完整输出写到 scripts\setup-last.log，方便定位报错（不用看 DSH 截断的提示）
+Start-Transcript -Path (Join-Path $PSScriptRoot "setup-last.log") -Force
+
 # 检查管理员权限：没有就提示并退出（语音环全局热键要管理员权限跑 DSH）
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
@@ -18,7 +21,6 @@ $env:TMP = $env:TEMP
 $env:TMPDIR = $env:TEMP
 $venv = Join-Path $root ".venv"
 $py = Join-Path $venv "Scripts\python.exe"
-<<<<<<< HEAD
 $cacheDir = Join-Path $root ".cache"
 
 # 桥文件路径：先读 config.json 的 bridgeFile，留空才用默认（用户在设置里改）
@@ -27,19 +29,20 @@ $bridgeFile = ""
 if (Test-Path $configFile) {
     try {
         $cfg = Get-Content $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($cfg.bridgeFile) { $bridgeFile = $cfg.bridgeFile }
+        if ($cfg.bridgeFile) {
+            $bf = ([string]$cfg.bridgeFile).Trim()
+            if ($bf) {
+                # 纯名字（没路径分隔符）= world 名，补成完整路径；已是路径就照用
+                if ($bf -notmatch '[\\/]') { $bf = Join-Path $env:USERPROFILE ".dsh\worlds\$bf\bridge.json" }
+                $bridgeFile = $bf
+            }
+        }
     } catch { }
 }
 if (-not $bridgeFile) {
     # 留空 = 默认路径，用户可在 config.json 的 bridgeFile 里改成自己的家地址
     $bridgeFile = Join-Path $env:USERPROFILE ".dsh\worlds\default\bridge.json"
 }
-
-=======
-$bridgeFile = Join-Path $env:USERPROFILE ".dsh\worlds\default\bridge.json"
-$cacheDir = Join-Path $root ".cache"
-
->>>>>>> master
 if (-not (Test-Path $venv)) {
     Write-Host "创建 venv: $venv"
     python -m venv $venv
@@ -55,8 +58,16 @@ if (-not (Test-Path $cacheDir)) {
     Write-Host ".cache 已存在: $cacheDir"
 }
 
-Write-Host "安装依赖..."
+Write-Host "安装 Python 依赖..."
 & $py -m pip install -r (Join-Path $root "requirements.txt")
+
+Write-Host "安装 Node.js 依赖..."
+Push-Location $root
+try {
+    npm install
+} finally {
+    Pop-Location
+}
 
 # 检查 bridge.json，没有就创建默认配置
 if (-not (Test-Path $bridgeFile)) {
@@ -90,3 +101,5 @@ Write-Host ""
 Write-Host "完成。插件默认用这个 venv："
 Write-Host "  $py"
 Write-Host "如需改路径，在 cordis 配置里设 pythonPath。"
+
+Stop-Transcript

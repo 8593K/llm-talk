@@ -197,17 +197,43 @@ def is_exit_command(text):
     return bool(re.fullmatch(rf'{cmd}(一下|吧|啊|了)?', normalized))
 
 
-def send_to_home(text):
+def load_voice_prompt():
+    """读 voice-prompt.md 完整内容，去掉 markdown 标记，返回纯文本。
+    12-23 改：发桥时 prompt 用完整内容（不被简化），让助手知道全部指令。"""
+    prompt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'voice-prompt.md')
+    try:
+        with open(prompt_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        # 去 markdown：# 标题前缀、**加粗**、空行
+        cleaned = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            line = re.sub(r'^#+\s*', '', line)  # 去 # 标题
+            line = re.sub(r'\*\*(.+?)\*\*', r'\1', line)  # 去 **加粗**
+            cleaned.append(line)
+        return '\n'.join(cleaned)
+    except Exception:
+        # 读不到就落回内置短 prompt
+        return "语音对话模式\n你现在在语音对话模式（回复会被朗读）。\n回复风格：简短口语化，不用 markdown，1-2 短句（约 40-60 中文字），用用户的语言回复。"
+
+
+def send_to_home(text, action='say'):
     """STT 转写经桥发去当前会话（不是家会话），当前会话用 speak_generation 回复用户。
     每次读 bridge.json 拿最新 origin/sayPath/token（token 重载会变）；发失败只记日志，不拦语音环。
     12-23 修：桥的 sayPath 是固定路由（/dsh-world/worlds/<名>/bridge/say），
-    不能拼 /say/{sessionId}——会话 id 放 body 的 sessionId 字段，桥自己认。"""
+    不能拼 /say/{sessionId}——会话 id 放 body 的 sessionId 字段，桥自己认。
+    12-23 加 action 参数：'stop'=停止生成，'say'=正常发消息。"""
     import json as _json
     try:
         with open(BRIDGE_FILE, 'r', encoding='utf-8') as f:
             info = _json.load(f)
         say_path = info['sayPath']
-        body = {'text': text}
+        # 12-23 修：action='stop' 时 text 可以是 None，桥要能处理
+        body = {'action': action}
+        if text is not None:
+            body['text'] = text
         if SESSION_ID:
             body['sessionId'] = SESSION_ID  # 桥 say 支持指定会话；不认时忽略、落家会话
         r = httpx.post(
@@ -219,10 +245,10 @@ def send_to_home(text):
             json=body,
             timeout=5,
         )
-        log(f"[llm-talk] 发去当前会话({SESSION_ID or 'home'}): {r.status_code} {text[:30]}", console=False)
+        log(f"[llm-talk] 发去当前会话({SESSION_ID or 'home'}): {r.status_code} action={action} text={text[:30] if text else 'None'}", console=False)
         # 12-23 只有 202 才算投递成功；非 202 醒目记日志（带上 body 里的错误信息）
         if r.status_code != 202:
-            log(f"[llm-talk] ⚠️ 桥未回 202（实际 {r.status_code}），消息可能没送到: {text[:30]} body={r.text[:120]}")
+            log(f"[llm-talk] ⚠️ 桥未回 202（实际 {r.status_code}），消息可能没送到: {text[:30] if text else 'None'} body={r.text[:120]}")
     except Exception as e:
         log(f"[llm-talk] 发当前会话失败（不影响语音）: {e}")
 
@@ -479,17 +505,25 @@ class VoiceLoop:
             return
         if is_exit_command(text):
             log(f"[llm-talk] 收到退出指令\"{EXIT_COMMAND}\"，退出语音模式")
-            await asyncio.to_thread(send_to_home, f"[语音] 用户说\"{text}\"，语音模式结束")
             # 退出信号：主循环检测到这个标志就 break
             self._exit_signal = True
             return
         log(f"[llm-talk] 用户说：{text}", console=False)
         # 中间 LLM 过滤：useful=false 丢弃，true 只送 summary 给桥
+        # 注意：过滤器只处理用户语音内容的总结，不处理 prompt 提示部分
         useful, summary, reason = await filter_transcript(text)
         if not useful:
             log(f"[llm-talk] 过滤判无有效信息，丢弃（理由：{reason}）", console=False)
             return
-        await asyncio.to_thread(send_to_home, f"[语音] 用户说：{summary}")
+        # 12-23 改方向：voice prompt 当消息发给助手，格式是提示性内容+「语音用户说什么」
+        # 12-23 加停止生成：切好句子后先发停止信号，再发达写内容
+        # 提示部分保持完整（不被 LLM 过滤器简化），只有用户语音内容被总结
+        prompt = load_voice_prompt()
+        # 先发停止信号（action='stop'），让当前会话停止生成
+        await asyncio.to_thread(send_to_home, None, action='stop')
+        # 再发达写内容（action='say'），prompt 完整 + 用户语音总结
+        message = f"{prompt}\n\n[语音] 用户说：{summary}"
+        await asyncio.to_thread(send_to_home, message, action='say')
 
     # ── ASR 服务生命周期（启动探测拉起，退出关掉）──
     async def ensure_asr(self):

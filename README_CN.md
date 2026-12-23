@@ -6,9 +6,10 @@ DeepSeek Harness 的连续语音对话插件——用嘴巴跟你的 AI 代理�
 
 ## 它能干什么
 
-llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能进语音模式——插件收音、转写、把文字送到代理的会话里。代理用 `speak_generation` 带声音回你。
+llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能进语音模式——插件收音、转写、把文字送到代理的会话里。代理用 `llm_talk_speak` 带声音回你。
 
 - **连续语音模式**——一 call 就进语音模式；按 F9 切录音，F10 退出，或者说「停」
+- **语音输出**——用 `llm_talk_speak` 让代理说话（edge-tts，零外部依赖）
 - **全局热键**——pynput 监听 F9/F10，窗口在后台也生效
 - **ASR 自管**——启动探测 52000 端口；没跑就自动拉起 speech.cpp，退出时关掉
 - **人设档案**——`prompt.md` 人设文件注入语音模式提示词（config 的 `personaFile` 可配）
@@ -24,7 +25,7 @@ llm-talk 给你的 DSH 代理装上嘴巴耳朵。调用 `llm_talk` 工具就能
 | 静音断句 | 本地 VAD | — |
 | 语音转文字 | **speech.cpp** 本地 ASR（`qwen3-asr-0.6b`，52000 端口） | 云端 Whisper / Groq / DashScope |
 | 理解 + 回话 | 经 dsh-world 桥送到代理的家会话 | 云端 LLM 接口 |
-| 文字转语音 | 本地 TTS（`speak_generation`，edge-tts / voice-bridge） | 云端 TTS（Edge 在线、OpenAI 等） |
+| 文字转语音 | **`llm_talk_speak`**（edge-tts，内置） | 云端 TTS（Edge 在线、OpenAI 等） |
 
 - **零成本**——不用 API key、不按次计费；ASR 模型下载一次就在本机跑
 - **隐私**——音频本地转写，不发往任何第三方语音服务
@@ -65,6 +66,19 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 - **F9** = 切录音（说「停」退语音模式）
 - **F10** = 退语音环
 - 窗口最小化或者你干别的事的时候也好使
+
+### 语音输出：`llm_talk_speak`
+
+让代理说话用 `llm_talk_speak` 工具，不是 `speak_generation`：
+
+```
+llm_talk_speak(text="你好，我是你的语音助手", emotion="happy")
+```
+
+- **text** — 要说话的文字（短而自然；长内容拆成多次调用）
+- **emotion** — neutral（默认）/ happy / excited / sad，影响语速和音高
+- 零外部依赖——用内置 edge-tts（晓伊音色），不用 API key
+- 串行队列 + 同句去重——同一句话已在队列就跳过
 
 ## 配置
 
@@ -119,7 +133,10 @@ llm-talk/
 ├── src/
 │   ├── index.js          # 插件主逻辑（HTTP 代理 + 工具注册 + /voice/filter 过滤端点）
 │   ├── client.js         # Client 半边（设置页按钮，状态由宿主 /state 轮询决定）
-│   └── voice_loop.py     # 语音交互循环（收音→VAD 切句→STT→过滤总结→发桥）
+│   ├── voice_loop.py     # 语音交互循环（收音→VAD 切句→STT→过滤总结→发桥）
+│   ├── tts.py            # TTS 模块（edge-tts 合成 + 播放）
+│   ├── edge-tts.js       # edge-tts 协议客户端（Node.js，供 llm_talk_speak 用）
+│   └── edge-drm-v2.js    # edge-tts DRM 令牌生成器
 └── scripts/
     ├── install.ps1       # 一键安装（venv+依赖+检查 speech/桥+装进 DSH）
     ├── setup.ps1         # 环境搭建（建 .venv + 装依赖）
@@ -129,8 +146,8 @@ llm-talk/
 
 ## 依赖
 
-- **Python**：`numpy`、`sounddevice`、`httpx`、`pynput`
-- **Node.js**：无（借 DSH 内置）
+- **Python**：`numpy`、`sounddevice`、`httpx`、`pynput`、`edge-tts`
+- **Node.js**：`ws`（edge-tts WebSocket 用，llm_talk_speak 内置）
 - **外部服务**：speech.cpp ASR（52000 端口）、dsh-world 桥（bridge.json）
 
 ## 注意

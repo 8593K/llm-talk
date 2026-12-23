@@ -1,6 +1,6 @@
 {
   "name": "@local/llm-talk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
@@ -21,6 +21,9 @@
     "locale/*.json",
     "icon.svg"
   ],
+  "dependencies": {
+    "ws": "^8.21.3"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

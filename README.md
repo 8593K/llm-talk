@@ -4,9 +4,10 @@ A continuous voice conversation plugin for DeepSeek Harness — talk to your AI 
 
 ## What it does
 
-llm-talk gives your DSH agent a voice. Call the `llm_talk` tool and start speaking — the plugin captures audio, transcribes it, and delivers the text to your agent's session. Your agent replies with voice via `speak_generation`.
+llm-talk gives your DSH agent a voice. Call the `llm_talk` tool and start speaking — the plugin captures audio, transcribes it, and delivers the text to your agent's session. Your agent replies with voice via `llm_talk_speak`.
 
 - **Continuous voice mode** — one call enters voice mode; press F9 to toggle recording, F10 to exit, or just say "stop"
+- **Voice output** — use `llm_talk_speak` to make your agent speak (edge-tts, zero external dependencies)
 - **Global hotkeys** — pynput listens for F9/F10 even when the window is in the background
 - **Self-managed ASR** — probes port 52000 on startup; auto-launches speech.cpp if not running, shuts it down on exit
 - **Persona profile** — a `prompt.md` persona file is injected into the voice-mode prompt (configurable via `personaFile`)
@@ -22,7 +23,7 @@ Most DSH voice plugins lean on the browser Web Speech API or cloud TTS/ASR (Open
 | Voice activity | local VAD (silence split) | — |
 | Speech-to-text | **speech.cpp** local ASR (`qwen3-asr-0.6b`, port 52000) | cloud Whisper / Groq / DashScope |
 | Understanding + reply | your agent's home session via the dsh-world bridge | cloud LLM endpoint |
-| Text-to-speech | local TTS via `speak_generation` (edge-tts / voice-bridge) | cloud TTS (Edge online, OpenAI, etc.) |
+| Text-to-speech | **`llm_talk_speak`** (edge-tts, built-in) | cloud TTS (Edge online, OpenAI, etc.) |
 
 - **Zero cost** — no API key, no per-request billing; the ASR model downloads once and runs on your machine
 - **Private** — audio is transcribed locally; nothing is sent to a third-party speech service
@@ -64,6 +65,19 @@ Say "start voice mode" or "open bridge" in your session, and the agent calls the
 - **F10** = exit voice loop
 - Works even when the window is minimized or you're doing something else
 
+### Voice output: `llm_talk_speak`
+
+To make your agent speak, use the `llm_talk_speak` tool instead of `speak_generation`:
+
+```
+llm_talk_speak(text="Hello, I am your voice assistant", emotion="happy")
+```
+
+- **text** — the text to speak (short and natural; split long content into multiple calls)
+- **emotion** — neutral (default) / happy / excited / sad, affects speech rate and pitch
+- Zero external dependencies — uses built-in edge-tts (Xiaoyi voice), no API key needed
+- Serial queue with dedup — same sentence already queued will be skipped
+
 ## Configuration
 
 Configuration is externalized in `config.json`, shared by both JS and Python:
@@ -100,13 +114,18 @@ llm-talk/
 ├── cordis.patch.yml      # Plugin config (loaded by DSH)
 ├── config.json           # External config (shared by JS/Python)
 ├── prompt.md             # Persona profile (injected into voice-mode prompt)
+├── voice-prompt.md       # Voice-mode system prompt (injected when voice mode active)
+├── filter-prompt.md      # LLM filter prompt (for transcript summarization)
 ├── requirements.txt      # Python dependencies
 ├── icon.svg              # Plugin icon
 ├── locale/               # Multi-language (zh/en)
 ├── src/
 │   ├── index.js          # Main plugin logic (HTTP proxy + tool registration)
 │   ├── client.js         # Client half (settings-page toggle button)
-│   └── voice_loop.py     # Voice interaction loop (capture→VAD→STT→bridge)
+│   ├── voice_loop.py     # Voice interaction loop (capture→VAD→STT→bridge)
+│   ├── tts.py            # TTS module (edge-tts synthesis + playback)
+│   ├── edge-tts.js       # edge-tts protocol client (Node.js, for llm_talk_speak)
+│   └── edge-drm-v2.js    # edge-tts DRM token generator
 └── scripts/
     ├── install.ps1       # One-click install (venv+deps+check speech/bridge+install to DSH)
     ├── setup.ps1         # Environment setup (create .venv + install deps)
@@ -116,8 +135,8 @@ llm-talk/
 
 ## Dependencies
 
-- **Python**: `numpy`, `sounddevice`, `httpx`, `pynput`
-- **Node.js**: none (uses DSH built-in)
+- **Python**: `numpy`, `sounddevice`, `httpx`, `pynput`, `edge-tts`
+- **Node.js**: `ws` (for edge-tts WebSocket, bundled with llm_talk_speak)
 - **External services**: speech.cpp ASR (port 52000), dsh-world bridge (bridge.json)
 
 ## Notes

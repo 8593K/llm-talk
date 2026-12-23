@@ -1,13 +1,13 @@
 /**
  * llm-talk 桥插件
  * 工具 llm_talk：一 call 进连续语音模式（收音→VAD→STT→发桥去家会话）
- * 12-21 新架构：脚本只管 收音+STT，转写经桥发去家会话，
- * 家会话收话用 speak_generation 回复用户。脚本不调 LLM、不做 TTS。
+ * 工具 llm_talk_speak：TTS 合成+播放（edge-tts 晓伊音色，零外部服务依赖）
+ * 12-23 重构：纯函数抽到模块顶层，路由表驱动，可变状态收进工厂闭包
  */
 import { spawn } from 'child_process'
 import { createServer } from 'http'
 import { readFile, writeFile } from 'fs/promises'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, readFileSync, writeFileSync } from 'fs'
 import { join, dirname, isAbsolute } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -16,414 +16,432 @@ const __dirname_pkg = dirname(fileURLToPath(import.meta.url))
 export const name = 'llm-talk'
 export const inject = ['tools', 'llm', 'webServer', 'systemPrompt']
 
-// 当前会话限定：记录哪些会话开了语音模式（抄 ZG2017/dsh-plugin-voice-loop 设计）
-const activeSessions = new Map()  // sessionId -> true
+// ════════════════════════════════════════════════════════════
+// 纯函数区：无副作用、不依赖 ctx/cfg，可单独测试
+// ════════════════════════════════════════════════════════════
 
-// 工具定义：llm_talk
-const TOOL_NAME = 'llm_talk'
-const TOOL_DESCRIPTION = '启动连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回复用户）。一 call 就进语音模式，直到说"停"才退。'
-
-// 配置外置：从 config.json 读默认值，cordis.patch.yml 的 config 覆盖（12-22 方案 A：配置外置）
-async function loadConfig() {
-  const configPath = join(__dirname_pkg, '..', 'config.json')
-  if (existsSync(configPath)) {
-    try {
-      return JSON.parse(await readFile(configPath, 'utf8'))
-    } catch {
-      // 文件坏了：落回默认值并重新生成
-    }
-  }
-  // config.json 不存在（或坏了）：用内置默认，并自动生成文件，用户可直接改
-  const defaults = {
-    bridgeFile: '',
-    exitCommand: '停',
-    asrPort: 52000,
-    speechExe: '',
-    pythonPath: '',
-    language: 'zh',
-    personaFile: 'prompt.md',
-    // 12-23 VAD 切句参数（可配）
-    silenceMs: 2000,
-    minSpeechMs: 300,
-    vadThreshold: 0.01,
-    // 12-23 中间 LLM 过滤 + 语音系统提示词
-    filterProvider: 'basalt',
-    filterModel: 'Qwen4-35B-A3B',
-    filterPromptFile: 'filter-prompt.md',
-    filterMaxTokens: 300,
-    filterTimeoutMs: 6000,
-    voicePromptFile: 'voice-prompt.md',
-  }
-  try {
-    await writeFile(configPath, JSON.stringify(defaults, null, 2), 'utf8')
-  } catch {
-    // 写不进去也不拦，内存里用默认值照样跑
-  }
-  return defaults
+const DEFAULT_CONFIG = {
+  bridgeFile: '',
+  exitCommand: '停',
+  asrPort: 52000,
+  speechExe: '',
+  pythonPath: '',
+  language: 'zh',
+  personaFile: 'prompt.md',
+  silenceMs: 2000,
+  minSpeechMs: 300,
+  vadThreshold: 0.01,
+  filterProvider: 'basalt',
+  filterModel: 'Qwen4-35B-A3B',
+  filterPromptFile: 'filter-prompt.md',
+  filterMaxTokens: 300,
+  filterTimeoutMs: 6000,
+  voicePromptFile: 'voice-prompt.md',
 }
 
-export async function apply(ctx, config) {
-  const fileConfig = await loadConfig()
-  const cfg = { ...fileConfig, ...config }
+// 相对路径 → 插件目录下解析；绝对路径 / 空串原样返回
+const resolveUnderPkg = (p) => (!p || isAbsolute(p) ? p : join(__dirname_pkg, '..', p))
 
-  // 12-23 单一 voice 记录：child=voice_loop.py 子进程，sessionId=绑定会话（切会话不丢状态）
-  const voice = { child: null, sessionId: null }
-
-  // 12-23 启动 voice_loop.py 子进程（工具 llm_talk 与 toggle-voice 路由共用，避免起两个 child）
-  const startVoiceChild = (sessionId) => {
-    voice.sessionId = sessionId
-    const scriptPath = join(__dirname_pkg, 'voice_loop.py')
-    const child = spawn(cfg.pythonPath, [scriptPath], {
-      env: {
-        ...process.env,
-        // 脚本只管 收音+STT，转写经桥发去当前会话（当前会话用 speak_generation 回复用户）
-        LT_BRIDGE_FILE: cfg.bridgeFile,
-        LT_EXIT_COMMAND: cfg.exitCommand,
-        // 12-22 语言：小窗 GUI 文本按这个切换（zh/en）
-        LT_LANGUAGE: cfg.language || 'zh',
-        // 12-23 当前会话限定：转写发去这个会话（桥 say 支持 sessionId），不是家会话
-        LT_SESSION_ID: sessionId,
-        // 12-23 中间 LLM 过滤：voice_loop.py 调宿主 /voice/filter 给转写过滤总结
-        LT_FILTER_URL: `http://127.0.0.1:${server.address().port}/voice/filter`,
-        // HF 缓存：用插件自己的 .cache（setup.ps1 会建）
-        HF_HOME: join(__dirname_pkg, '..', '.cache'),
-      },
-      // Python 自己开一个控制台窗口打印日志（监控窗：上下文用量、你说什么、我回什么）
-      stdio: 'inherit',
-    })
-    voice.child = child
-    // 12-23 回调守卫：只有这个 child 还是当前 voice.child 才清理，
-    // 避免「停了 A 又起 B」时 A 的延迟退出事件误清掉 B 的记录
-    child.on('error', (err) => {
-      if (voice.child !== child) return
-      console.error(`[llm-talk] 启动 voice_loop.py 失败: ${err.message}`)
-      if (voice.sessionId) activeSessions.delete(voice.sessionId)  // 启动失败也要清理
-      voice.child = null
-      voice.sessionId = null
-    })
-    child.on('exit', (code) => {
-      if (voice.child !== child) return  // 已被停止分支清理或换了新 child，跳过
-      const boundSession = voice.sessionId  // 先记下绑定会话，清空后再用来发退出通知
-      console.log(`[llm-talk] voice_loop.py 退出，code=${code}`)
-      if (boundSession) activeSessions.delete(boundSession)  // 语音模式结束，清理标记
-      voice.child = null
-      voice.sessionId = null
-      // 语音结束：递话唤醒绑定会话（12-23 修：不再一律落回家会话）
-      notifyHome('[llm-talk] 语音模式结束了。', boundSession)
-    })
-  }
-
-  // ── bridgeFile 解析：世界名（如 myworld）/ 相对路径 / 绝对路径；留空 = 用 DSH_HOME/worlds 下的默认桥 ──
+// 配置归一化：纯函数，返回新对象，不修改输入
+const normalizeConfig = (cfg) => {
   const dshHome = process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME, '.dsh')
-  if (!cfg.bridgeFile) {
-    cfg.bridgeFile = join(dshHome, 'worlds', 'default', 'bridge.json')
-  } else if (!isAbsolute(cfg.bridgeFile)) {
-    // 世界名或相对路径：在 DSH_HOME/worlds 下解析；不带 .json 的自动补 bridge.json
-    cfg.bridgeFile = cfg.bridgeFile.endsWith('.json')
-      ? join(dshHome, 'worlds', cfg.bridgeFile)
-      : join(dshHome, 'worlds', cfg.bridgeFile, 'bridge.json')
+  const bridge = !cfg.bridgeFile
+    ? join(dshHome, 'worlds', 'default', 'bridge.json')
+    : isAbsolute(cfg.bridgeFile)
+      ? cfg.bridgeFile
+      : cfg.bridgeFile.endsWith('.json')
+        ? join(dshHome, 'worlds', cfg.bridgeFile)
+        : join(dshHome, 'worlds', cfg.bridgeFile, 'bridge.json')
+  return {
+    ...cfg,
+    bridgeFile: bridge,
+    pythonPath: cfg.pythonPath || join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe'),
+    language: cfg.language || 'zh',
+    personaFile: resolveUnderPkg(cfg.personaFile),
+    filterPromptFile: resolveUnderPkg(cfg.filterPromptFile),
+    voicePromptFile: resolveUnderPkg(cfg.voicePromptFile),
   }
+}
 
-  // ── pythonPath 自动解析：留空 = 用插件自己的 .venv（scripts/setup.ps1 建的） ──
-  // 用 pythonw.exe（无控制台版），只留 tkinter 小窗口，不弹黑框
-  if (!cfg.pythonPath) {
-    cfg.pythonPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe')
-  }
+// 读 JSON 文件，失败返回 null（不抛）
+const safeJson = (s) => { try { return JSON.parse(s) } catch { return null } }
 
-  // ── 语言默认值：留空 = 中文 ──
-  if (!cfg.language) {
-    cfg.language = 'zh'
-  }
+// 读请求体 → 解析 JSON；失败返回 { ok: false }
+const parseJsonBody = async (req) => {
+  const chunks = []
+  for await (const c of req) chunks.push(c)
+  const parsed = safeJson(Buffer.concat(chunks).toString('utf8'))
+  return parsed === null ? { ok: false } : { ok: true, value: parsed }
+}
 
-  // ── personaFile 解析：人设档案文件路径；绝对路径原样用，相对路径在插件目录下解析（默认 prompt.md）；留空 = 不注入人设 ──
-  if (cfg.personaFile && !isAbsolute(cfg.personaFile)) {
-    cfg.personaFile = join(__dirname_pkg, '..', cfg.personaFile)
-  }
+// JSON 响应快捷
+const json = (res, status, body) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
 
-  // ── 12-23 filter/voice prompt 文件解析：绝对路径原样用，相对路径在插件目录下解析；留空 = 用内置 fallback ──
-  if (cfg.filterPromptFile && !isAbsolute(cfg.filterPromptFile)) {
-    cfg.filterPromptFile = join(__dirname_pkg, '..', cfg.filterPromptFile)
+// 流式收集：text-delta 拼接 + finish 原因
+const collectStream = async (stream) => {
+  const events = []
+  for await (const chunk of stream) events.push(chunk)
+  return {
+    text: events.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''),
+    finishReason: events.findLast((c) => c.type === 'finish')?.reason ?? null,
   }
-  if (cfg.voicePromptFile && !isAbsolute(cfg.voicePromptFile)) {
-    cfg.voicePromptFile = join(__dirname_pkg, '..', cfg.voicePromptFile)
-  }
+}
 
-  // ── 结束唤醒会话：借 dsh-world 的桥把话递进去（token 每次重载都变，现读 bridge.json） ──
-  // 12-23 修：透传绑定会话 sessionId，退出通知发去语音环绑定的会话，不是一律落回家会话
-  async function notifyHome(text, sessionId) {
-    try {
-      const info = JSON.parse(await readFile(cfg.bridgeFile, 'utf8'))
-      const body = { text }
-      if (sessionId) body.sessionId = sessionId  // 桥 say 支持指定会话；不认时忽略、落家会话
-      const res = await fetch(info.origin + info.sayPath, {
+// OpenAI tools → DSH ToolSchema
+const toDshTools = (tools) =>
+  (Array.isArray(tools) ? tools : []).map((t) => {
+    const fn = t.function ?? t
+    return {
+      name: fn.name,
+      description: fn.description ?? '',
+      parameters: fn.parameters ?? { type: 'object', properties: {} },
+    }
+  })
+
+// OpenAI tool_call → DSH ContentBlock
+const toolCallToBlock = (tc) => ({
+  type: 'tool-call',
+  id: tc.id,
+  name: (tc.function ?? {}).name,
+  arguments: (tc.function ?? {}).arguments ?? '{}',
+})
+
+// OpenAI message → DSH ModelMessage
+const toDshMessage = (m, source) => {
+  const content = typeof m.content === 'string' ? m.content : ''
+  if (m.role === 'assistant') {
+    const blocks = [
+      ...(content ? [{ type: 'text', text: content }] : []),
+      ...(Array.isArray(m.tool_calls) ? m.tool_calls.map(toolCallToBlock) : []),
+    ]
+    return { role: 'assistant', content: blocks.length ? blocks : [{ type: 'text', text: '' }], source }
+  }
+  if (m.role === 'tool') {
+    return {
+      role: 'user',
+      content: [{ type: 'text', text: `（工具 ${m.tool_call_id ?? ''} 返回）${content || JSON.stringify(m.content ?? '')}` }],
+    }
+  }
+  return { role: m.role, content: [{ type: 'text', text: content }] }
+}
+
+// 拆 system 消息出来
+const splitSystem = (messages) => ({
+  system: (messages ?? [])
+    .filter((m) => m.role === 'system')
+    .map((m) => (typeof m.content === 'string' ? m.content : ''))
+    .join('\n'),
+  rest: (messages ?? []).filter((m) => m.role !== 'system'),
+})
+
+// 剥 ``` 围栏 + 提取 JSON 对象
+const parseFilterJson = (out) => {
+  const cleaned = out.replace(/```json/gi, '').replace(/```/g, '').trim()
+  const start = cleaned.indexOf('{')
+  const end = cleaned.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  return safeJson(cleaned.slice(start, end + 1))
+}
+
+// 流异常结束的原因字符串
+const streamFailureDetail = (finishReason) =>
+  finishReason && (finishReason.kind === 'error' || finishReason.kind === 'aborted')
+    ? (finishReason.failure ? `${finishReason.failure.code}: ${finishReason.failure.message}` : finishReason.kind)
+    : null
+
+// 读 prompt 文件，读不到落回 fallback
+const readPromptFile = (path, fallback) => {
+  if (!path || !existsSync(path)) return fallback
+  try { return readFileSync(path, 'utf8').trim() || fallback } catch { return fallback }
+}
+
+// 情绪 → rate/pitch 映射
+const EMOTION_MAP = {
+  neutral: { rate: '+0%', pitch: '+10Hz' },
+  happy: { rate: '+5%', pitch: '+15Hz' },
+  excited: { rate: '+10%', pitch: '+20Hz' },
+  sad: { rate: '-30%', pitch: '+0Hz' },
+}
+
+// PowerShell 播放脚本
+const PLAY_PS1 = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$b64 = [Console]::In.ReadToEnd().Trim()
+if (-not $b64) { exit 1 }
+$bytes = [Convert]::FromBase64String($b64)
+$mp3 = Join-Path $env:TEMP ("llm_talk_speak_" + [guid]::NewGuid().ToString('N') + ".mp3")
+[IO.File]::WriteAllBytes($mp3, $bytes)
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Open([uri]$mp3)
+$deadline = (Get-Date).AddSeconds(20)
+while (-not $p.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+$p.Play()
+[Console]::Out.WriteLine("PLAYING")
+[Console]::Out.Flush()
+if ($p.NaturalDuration.HasTimeSpan) {
+    Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 800)
+} else {
+    Start-Sleep -Seconds 5
+}
+$p.Close()
+Remove-Item $mp3 -Force
+`
+
+// base64 编码 PS 脚本
+const psEncoded = (script) => Buffer.from(script, 'utf16le').toString('base64')
+
+// deferred Promise 快捷（一个变量持有 promise+resolve+reject）
+const deferred = () => {
+  const d = {}
+  d.promise = new Promise((res, rej) => { d.resolve = res; d.reject = rej })
+  return d
+}
+
+// 播放 base64 音频：返回 started/done 两个信号
+const playBase64 = (b64) => {
+  const started = deferred()
+  const done = deferred()
+  started.promise.catch(() => {})
+  const child = spawn(
+    'powershell',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', psEncoded(PLAY_PS1)],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  const sig = { err: '', startedSettled: false, doneSettled: false }
+  child.stderr.on('data', (d) => { sig.err += d.toString() })
+  child.stdout.on('data', (d) => {
+    if (!sig.startedSettled && d.toString().includes('PLAYING')) {
+      sig.startedSettled = true
+      started.resolve()
+    }
+  })
+  child.on('error', (e) => {
+    if (!sig.doneSettled) {
+      sig.doneSettled = true
+      if (!sig.startedSettled) { sig.startedSettled = true; started.reject(e) }
+      done.reject(e)
+    }
+  })
+  child.on('close', (code) => {
+    if (!sig.doneSettled) {
+      sig.doneSettled = true
+      code === 0 ? done.resolve() : done.reject(new Error(sig.err.trim() || 'powershell exit ' + code))
+    }
+  })
+  child.stdin.write(b64)
+  child.stdin.end()
+  return { started: started.promise, done: done.promise }
+}
+
+// 桌宠日志文件路径
+const PET_LOG_FILES = [
+  join(process.env.USERPROFILE || '', '.dsh', 'dsh-pet', 'logs.txt'),
+  join(process.env.USERPROFILE || '', '.dsh', 'dsh-pet-dshwe', 'logs.txt'),
+]
+
+// 从桌宠日志探端口
+const candidatePorts = () =>
+  [...new Set(
+    PET_LOG_FILES.flatMap((file) => {
+      try {
+        const hits = [...readFileSync(file, 'utf8').matchAll(/desktop helper started \(config: http:\/\/127\.0\.0\.1:(\d+)\//g)]
+        return hits.length ? [Number(hits.at(-1)[1])] : []
+      } catch { return [] }
+    }),
+  )].filter(Boolean)
+
+// 桌宠气泡
+const bubblePet = async (text, rate) => {
+  const duration = Math.min(30000, Math.round((2000 + text.length * 200) / (1 + parseFloat(rate) / 100 || 0)))
+  await Promise.allSettled(
+    candidatePorts().map((port) =>
+      fetch(`http://127.0.0.1:${port}/dsh-pet-7340/broadcast?pet=main&surface=desktop`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-dsh-world-token': info.token,
-        },
-        body: JSON.stringify(body),
-      })
-      const respBody = await res.json().catch(() => ({}))
-      console.log(`[llm-talk] 会话唤醒投递(${sessionId || 'home'}): ${res.status} ${JSON.stringify(respBody)}`)
-    } catch (e) {
-      console.error(`[llm-talk] 唤醒会话失败: ${e.message}`)
-    }
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text, duration }),
+        signal: AbortSignal.timeout(3000),
+      }).then((res) => res.json().catch(() => null)),
+    ),
+  )
+}
+
+// edge-tts 合成
+const synth = async (text, rate, pitch) => {
+  const { synthesizeSpeech } = await import('./edge-tts.js')
+  const buf = await synthesizeSpeech({
+    text: '[pause:300ms]' + text,
+    voice: 'zh-CN-XiaoyiNeural',
+    rate,
+    pitch,
+  })
+  if (!buf?.length) throw new Error('edge-tts 合成结果为空')
+  return buf
+}
+
+// 环境检查项（声明式）
+const envCheckItems = (cfg) => [
+  { label: 'Python 虚拟环境（.venv）', path: join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe') },
+  { label: 'speech.cpp ASR 服务', path: cfg.speechExe || join(process.env.LOCALAPPDATA || '', 'Programs', 'speech.cpp', 'current', 'speech.exe') },
+  { label: 'dsh-world 桥文件（bridge.json）', path: cfg.bridgeFile },
+  { label: 'pip（Python 包管理器）', path: join(__dirname_pkg, '..', '.venv', 'Scripts', 'pip.exe') },
+  { label: 'Node.js 依赖（ws）', path: join(__dirname_pkg, '..', 'node_modules', 'ws', 'package.json') },
+]
+
+// 环境检查：已装列 installed，缺的列 missing
+const envCheck = (cfg) => {
+  const items = envCheckItems(cfg)
+  return {
+    installed: items.filter((it) => existsSync(it.path)).map((it) => it.label),
+    missing: items.filter((it) => !existsSync(it.path)).map((it) => it.label),
   }
+}
 
-  // ── 本地 OpenAI 兼容代理：voice_loop.py → 这里 → ctx.llm（借用 DSH 通道） ──
-  const server = createServer(async (req, res) => {
-    // 调试口：列出可用的 provider 和 model，方便定位该填哪个
-    if (req.method === 'GET' && req.url === '/debug/providers') {
-      try {
-        const providers = ctx.llm.listProviders().map((p) => p.id)
-        const models = {}
-        for (const pid of providers) {
-          try {
-            models[pid] = (await ctx.llm.listModels(pid)).map((m) => m.id)
-          } catch (e) {
-            models[pid] = `listModels 失败: ${e.message}`
-          }
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ providers, models }, null, 2))
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: e.message }))
-      }
-      return
-    }
-    // 调试口：列出 DSH 工具名（voice_loop.py 检测 see_now 等工具是否装了）
-    if (req.method === 'GET' && req.url === '/debug/tools') {
-      try {
-        const tools = ctx.tools.getAll().map((t) => t.name)
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ tools }, null, 2))
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: e.message }))
-      }
-      return
-    }
-    // 调用口：voice_loop.py 的语音环 LLM 调 DSH 工具（如 see_now）走这里转发
-    if (req.method === 'POST' && req.url === '/invoke-tool') {
-      let body = ''
-      for await (const chunk of req) body += chunk
-      let parsed
-      try {
-        parsed = JSON.parse(body)
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'bad json' }))
-        return
-      }
-      try {
-        const result = await ctx.tools.execute({
-          calls: [{
-            type: 'tool-call',
-            id: 'voice-' + Date.now(),
-            name: parsed.name,
-            arguments: JSON.stringify(parsed.arguments || {}),
-          }],
-          signal: new AbortController().signal,
-        })
-        const r = result.results?.[0]
-        // 返回完整 ContentBlock[]（含 image block），voice_loop.py 自己决定要不要走看图模型
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, content: r?.content || [], value: r?.value }))
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: e.message }))
-      }
-      return
-    }
-    // 看图口：see_now 的结果（含 image block）丢给看图模型描述成文字，免费对话模型不背图片 token
-    if (req.method === 'POST' && req.url === '/describe-image') {
-      let body = ''
-      for await (const chunk of req) body += chunk
-      let parsed
-      try {
-        parsed = JSON.parse(body)
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'bad json' }))
-        return
-      }
-      try {
-        const content = parsed.content || []
-        let description = ''
-        // 留空 = 借 DSH 内置通道，不用单独填（config.json 里没这些字段，直接用 undefined）
-        for await (const chunk of ctx.llm.stream({
-          provider: undefined,
-          model: undefined,
-          system: '用中文详细描述画面内容，简洁但别漏关键信息（人物/动作/场景/文字）。',
-          messages: [{ role: 'user', content }],
-        })) {
-          if (chunk.type === 'text-delta') description += chunk.text
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, description }))
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: e.message }))
-      }
-      return
-    }
-    // 12-23 过滤口：voice_loop.py 的转写 → 这里 → 中间 LLM 判有用 + 压缩摘要（basalt 直连，不从 Python 连）
-    if (req.method === 'POST' && req.url === '/voice/filter') {
-      let body = ''
-      for await (const chunk of req) body += chunk
-      let parsed
-      try {
-        parsed = JSON.parse(body)
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'bad json' }))
-        return
-      }
-      let finishReason = null
-      try {
-        const text = parsed.text || ''
-        // 过滤 prompt 从 filter-prompt.md 读（读不到落回内置短 prompt，不挡过滤）
-        let system = ''
-        if (cfg.filterPromptFile && existsSync(cfg.filterPromptFile)) {
-          try {
-            system = readFileSync(cfg.filterPromptFile, 'utf8')
-          } catch {
-            system = ''
-          }
-        }
-        if (!system) {
-          system = '你是语音转写的过滤器。判断转写有无有效信息，有则压缩成干净摘要。只输出 JSON：{"useful": bool, "summary": str, "reason": str}'
-        }
-        let out = ''
-        // 12-23 过滤模型走 config（filterProvider/filterModel/filterMaxTokens），留空落回 basalt/Qwen4-35B-A3B
-        for await (const chunk of ctx.llm.stream({
-          provider: cfg.filterProvider || 'basalt',
-          model: cfg.filterModel || 'Qwen4-35B-A3B',
-          system,
-          messages: [{ role: 'user', content: [{ type: 'text', text }] }],
-          maxTokens: cfg.filterMaxTokens || 300,
-        })) {
-          if (chunk.type === 'text-delta') out += chunk.text
-          else if (chunk.type === 'finish') finishReason = chunk.reason
-        }
-        // finish.reason.kind 可能是 error/aborted（不抛异常），得自己检查
-        if (finishReason && (finishReason.kind === 'error' || finishReason.kind === 'aborted')) {
-          const detail = finishReason.failure
-            ? `${finishReason.failure.code}: ${finishReason.failure.message}`
-            : finishReason.kind
-          throw new Error(`LLM 流异常结束: ${detail}`)
-        }
-        // 解析模型输出 JSON（可能裹 ```json 围栏，先剥再抠 JSON 对象）
-        const cleaned = out.replace(/```json/gi, '').replace(/```/g, '').trim()
-        const start = cleaned.indexOf('{')
-        const end = cleaned.lastIndexOf('}')
-        let result = null
-        if (start >= 0 && end > start) {
-          try {
-            result = JSON.parse(cleaned.slice(start, end + 1))
-          } catch {
-            result = null
-          }
-        }
-        if (result && typeof result.useful === 'boolean') {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({
-            ok: true,
-            useful: result.useful,
-            summary: typeof result.summary === 'string' ? result.summary : '',
-            reason: typeof result.reason === 'string' ? result.reason : '',
-          }))
-        } else {
-          // 模型没吐出可解析 JSON：落回 useful=true、summary=原文（宁可多送不可漏送）
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: true, useful: true, summary: text, reason: 'filter 输出不可解析，落回原文' }))
-        }
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: e.message }))
-      }
-      return
-    }
-    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
-      res.writeHead(404, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: 'not found' }))
-      return
-    }
-    let body = ''
-    for await (const chunk of req) body += chunk
-    let parsed
-    try {
-      parsed = JSON.parse(body)
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: 'bad json' }))
-      return
-    }
+// 真跑安装脚本 setup.ps1，收集输出与退出码
+const runSetupScript = () =>
+  new Promise((resolve) => {
+    const scriptPath = join(__dirname_pkg, '..', 'scripts', 'setup.ps1')
+    const logPath = join(__dirname_pkg, '..', 'scripts', 'setup-last.log')
+    const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const out = []
+    const log = (tag) => { try { writeFileSync(logPath, `[${tag}]\n${out.join('')}\n`, 'utf8') } catch {} }
+    child.stdout.on('data', (d) => out.push(d.toString()))
+    child.stderr.on('data', (d) => out.push(d.toString()))
+    child.on('error', (e) => { log('spawn-error'); resolve({ code: -1, out: String(e?.message ?? e) }) })
+    child.on('close', (code) => { const c = code ?? -1; log(`exit-${c}`); resolve({ code: c, out: out.join('') }) })
+  })
 
-    // 解析 tools（OpenAI 格式 → DSH ToolSchema {name, description, parameters}）
-    const tools = (Array.isArray(parsed.tools) ? parsed.tools : []).map((t) => {
-      const fn = t.function || t
-      return {
-        name: fn.name,
-        description: fn.description || '',
-        parameters: fn.parameters || { type: 'object', properties: {} },
+// TTS 队列工厂：串行播放 + 同句去重，可变状态收进闭包
+const createSpeakQueue = () => {
+  const queue = []
+  let current = null
+  let pumping = false
+  const enqueue = ({ norm, text, rate, pitch }) => {
+    queue.push({ norm, text, rate, pitch })
+    if (pumping) return
+    pumping = true
+    void (async () => {
+      while (queue.length) {
+        const item = queue.shift()
+        current = item.norm
+        try {
+          const buf = await synth(item.text, item.rate, item.pitch)
+          const { started, done } = playBase64(buf.toString('base64'))
+          started.then(() => bubblePet(item.text, item.rate)).catch(() => {})
+          await done
+        } catch (e) {
+          console.error('[llm-talk speak] 合成/播放失败:', e)
+        }
       }
+      current = null
+      pumping = false
+    })()
+  }
+  const isPending = (norm) => norm === current || queue.some((it) => it.norm === norm)
+  return { enqueue, isPending }
+}
+
+// ════════════════════════════════════════════════════════════
+// 配置加载
+// ════════════════════════════════════════════════════════════
+
+const loadConfig = async () => {
+  const configPath = join(__dirname_pkg, '..', 'config.json')
+  const fromFile = existsSync(configPath)
+    ? await readFile(configPath, 'utf8').then(JSON.parse).catch(() => null)
+    : null
+  if (fromFile) return fromFile
+  await writeFile(configPath, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8').catch(() => {})
+  return DEFAULT_CONFIG
+}
+
+// ════════════════════════════════════════════════════════════
+// 会话标记（模块级，跨 apply 调用共享）
+// ════════════════════════════════════════════════════════════
+
+const activeSessions = new Map()
+
+// ════════════════════════════════════════════════════════════
+// 路由表
+// ════════════════════════════════════════════════════════════
+
+const proxyRoutes = {
+  'GET /debug/providers': async (ctx, _req, res) => {
+    const providers = ctx.llm.listProviders().map((p) => p.id)
+    const models = Object.fromEntries(
+      await Promise.all(
+        providers.map(async (pid) => {
+          try { return [pid, (await ctx.llm.listModels(pid)).map((m) => m.id)] }
+          catch (e) { return [pid, `listModels 失败: ${e.message}`] }
+        }),
+      ),
+    )
+    json(res, 200, { providers, models })
+  },
+
+  'GET /debug/tools': async (ctx, _req, res) => {
+    json(res, 200, { tools: ctx.tools.getAll().map((t) => t.name) })
+  },
+
+  'POST /invoke-tool': async (ctx, req, res) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { error: 'bad json' })
+    const result = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: 'voice-' + Date.now(),
+        name: value.name,
+        arguments: JSON.stringify(value.arguments ?? {}),
+      }],
+      signal: new AbortController().signal,
     })
+    const r = result.results?.[0]
+    json(res, 200, { ok: true, content: r?.content ?? [], value: r?.value })
+  },
 
-    // 拆 system 出来（DSH GenerateOptions 的 system 是独立字段）
-    let system = ''
-    const messages = []
-    for (const m of parsed.messages || []) {
-      const content = typeof m.content === 'string' ? m.content : ''
-      if (m.role === 'system') {
-        system += (system ? '\n' : '') + content
-      } else if (m.role === 'assistant') {
-        // DSH llm 服务要求 assistant 消息带 source（ModelMessageSource），
-        // replayState 就藏在 source 里；不补的话服务读 source.replayState 会炸
-        if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
-          // assistant 带 tool_calls：content 用 ContentBlock[]（text + tool-call 块）
-          const blocks = []
-          if (content) blocks.push({ type: 'text', text: content })
-          for (const tc of m.tool_calls) {
-            const fn = tc.function || {}
-            blocks.push({
-              type: 'tool-call',
-              id: tc.id,
-              name: fn.name,
-              arguments: fn.arguments || '{}',
-            })
-          }
-          messages.push({
-            role: 'assistant',
-            content: blocks,
-            source: {
-              kind: 'model',
-              provider: parsed.provider || cfg.llmProvider,
-              model: parsed.model || cfg.llmModel,
-            },
-          })
-        } else {
-          messages.push({
-            role: 'assistant',
-            content: [{ type: 'text', text: content }],
-            source: {
-              kind: 'model',
-              provider: parsed.provider || cfg.llmProvider,
-              model: parsed.model || cfg.llmModel,
-            },
-          })
-        }
-      } else if (m.role === 'tool') {
-        // tool 结果：DSH ContentBlockMap 没有 tool-result 块，转成 user 文本消息
-        messages.push({
-          role: 'user',
-          content: [{ type: 'text', text: `（工具 ${m.tool_call_id || ''} 返回）${content || JSON.stringify(m.content || '')}` }],
-        })
-      } else {
-        messages.push({ role: m.role, content: [{ type: 'text', text: content }] })
-      }
-    }
+  'POST /describe-image': async (ctx, req, res, cfg) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { error: 'bad json' })
+    const { text } = await collectStream(ctx.llm.stream({
+      provider: undefined,
+      model: undefined,
+      system: '用中文详细描述画面内容，简洁但别漏关键信息（人物/动作/场景/文字）。',
+      messages: [{ role: 'user', content: value.content ?? [] }],
+    }))
+    json(res, 200, { ok: true, description: text })
+  },
+
+  'POST /voice/filter': async (ctx, req, res, cfg) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { error: 'bad json' })
+    const text = value.text ?? ''
+    const system = readPromptFile(cfg.filterPromptFile, '你是语音转写的过滤器。判断转写有无有效信息，有则压缩成干净摘要。只输出 JSON：{"useful": bool, "summary": str, "reason": str}')
+    const { text: out, finishReason } = await collectStream(ctx.llm.stream({
+      provider: cfg.filterProvider || 'basalt',
+      model: cfg.filterModel || 'Qwen4-35B-A3B',
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+      maxTokens: cfg.filterMaxTokens || 300,
+    }))
+    const failure = streamFailureDetail(finishReason)
+    if (failure) throw new Error(`LLM 流异常结束: ${failure}`)
+    const parsed = parseFilterJson(out)
+    return parsed && typeof parsed.useful === 'boolean'
+      ? json(res, 200, { ok: true, useful: parsed.useful, summary: typeof parsed.summary === 'string' ? parsed.summary : '', reason: typeof parsed.reason === 'string' ? parsed.reason : '' })
+      : json(res, 200, { ok: true, useful: true, summary: text, reason: 'filter 输出不可解析，落回原文' })
+  },
+
+  'POST /v1/chat/completions': async (ctx, req, res, cfg) => {
+    const { ok, value: parsed } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { error: 'bad json' })
+
+    const { system, rest } = splitSystem(parsed.messages)
+    const source = { kind: 'model', provider: parsed.provider || cfg.llmProvider, model: parsed.model || cfg.llmModel }
+    const messages = rest.map((m) => toDshMessage(m, source))
+    const tools = toDshTools(parsed.tools)
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -431,126 +449,252 @@ export async function apply(ctx, config) {
       'Connection': 'keep-alive',
     })
     const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`)
-    try {
-      let gotText = false
-      let gotToolCall = false
-      let finishReason = null
-      // 累积 tool call 参数（tool-call-delta 是增量，block-end 给完整块）
-      const toolCallsAcc = {}
-      const streamOnce = async (provider, model) => {
-      for await (const chunk of ctx.llm.stream({
+
+    // 累加器：代替散落的 gotText/gotToolCall/finishReason/toolCallsAcc
+    const acc = { text: false, toolCall: false, finishReason: null }
+    const streamOnce = (provider, model) =>
+      ctx.llm.stream({
         provider,
         model,
         system: system || undefined,
         messages,
         ...(tools.length ? { tools } : {}),
-      })) {
+      })
+
+    const consumeStream = async (provider, model) => {
+      for await (const chunk of streamOnce(provider, model)) {
         if (chunk.type === 'text-delta') {
-          gotText = true
+          acc.text = true
           send({ choices: [{ delta: { content: chunk.text } }] })
         } else if (chunk.type === 'tool-call-delta') {
-          // 增量累积 tool call（id/name/argumentsDelta）
-          gotToolCall = true
-          const idx = chunk.index || 0
-          if (!toolCallsAcc[idx]) {
-            toolCallsAcc[idx] = { id: chunk.id, name: chunk.name || '', arguments: '' }
-          }
-          if (chunk.name) toolCallsAcc[idx].name = chunk.name
-          toolCallsAcc[idx].arguments += (chunk.argumentsDelta || '')
-        } else if (chunk.type === 'block-end') {
-          // block-end 给完整块；tool-call 块转成 OpenAI 格式 tool_calls 吐给 voice_loop.py
-          const b = chunk.block
-          if (b && b.type === 'tool-call') {
-            gotToolCall = true
-            send({
-              choices: [{
-                delta: {
-                  tool_calls: [{
-                    index: chunk.index || 0,
-                    id: b.id,
-                    type: 'function',
-                    function: { name: b.name, arguments: b.arguments },
-                  }],
-                },
-              }],
-            })
-          }
+          acc.toolCall = true
+        } else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
+          acc.toolCall = true
+          send({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: chunk.index ?? 0,
+                  id: chunk.block.id,
+                  type: 'function',
+                  function: { name: chunk.block.name, arguments: chunk.block.arguments },
+                }],
+              },
+            }],
+          })
         } else if (chunk.type === 'finish') {
-          finishReason = chunk.reason
+          acc.finishReason = chunk.reason
         }
       }
-      }
-      // 主模型失败（免费额度用完/限流等）→ 自动切备用模型重试一次
+    }
+
+    try {
+      // 主模型失败 → 自动切备用（留空 = 借 DSH 内置通道）
       try {
-        // 留空 = 借 DSH 内置通道，不用单独填（config.json 里没这些字段，直接用 undefined）
-        const provider = parsed.provider || undefined
-        const model = parsed.model || undefined
-        await streamOnce(provider, model)
+        await consumeStream(parsed.provider || undefined, parsed.model || undefined)
       } catch (err) {
-        // 备用模型也留空 = 借 DSH 内置通道（config.json 里没这些字段，直接用 undefined）
         send({ choices: [{ delta: { content: `（主模型失败：${err.message}；已自动切备用）\n` } }] })
-        await streamOnce(undefined, undefined)
+        await consumeStream(undefined, undefined)
       }
-      if (!gotText && !gotToolCall) {
-        let detail = '流里没有任何 text-delta'
-        if (finishReason && (finishReason.kind === 'error' || finishReason.kind === 'aborted')) {
-          detail = finishReason.failure
-            ? `${finishReason.failure.code}: ${finishReason.failure.message}`
-            : finishReason.kind
-        }
+      if (!acc.text && !acc.toolCall) {
+        const detail = streamFailureDetail(acc.finishReason) ?? '流里没有任何 text-delta'
         send({ choices: [{ delta: { content: `（LLM 没返回内容：${detail}）` } }] })
       }
-      // 有 tool call 就报 tool_calls，否则 stop（OpenAI 语义）
-      send({ choices: [{ delta: {}, finish_reason: gotToolCall ? 'tool_calls' : 'stop' }] })
+      send({ choices: [{ delta: {}, finish_reason: acc.toolCall ? 'tool_calls' : 'stop' }] })
     } catch (err) {
       send({ choices: [{ delta: { content: `\n（LLM 调用失败：${err.message}）` } }] })
     }
     res.write('data: [DONE]\n\n')
     res.end()
+  },
+}
+
+// ════════════════════════════════════════════════════════════
+// 设置页路由表
+// ════════════════════════════════════════════════════════════
+
+const settingsRoutes = {
+  '/llm-talk-api/check-env': async (_req, res, cfg) => {
+    const { installed, missing } = envCheck(cfg)
+    json(res, 200, {
+      ok: true,
+      installed,
+      missing,
+      message: missing.length === 0 ? '五个环境已齐' : `环境缺少 ${missing.length} 项`,
+    })
+  },
+
+  '/llm-talk-api/setup': async (_req, res, cfg) => {
+    const { code, out } = await runSetupScript()
+    const { installed, missing } = envCheck(cfg)
+    const ok = code === 0
+    json(res, 200, {
+      ok,
+      installed,
+      missing,
+      output: out.trim(),
+      message: ok
+        ? (missing.length === 0 ? '环境安装完成，五个环境已齐' : `安装完成，仍缺 ${missing.length} 项`)
+        : `安装脚本退出码 ${code}：${out.trim().split('\n').filter(Boolean).slice(0, 3).join(' ') || '无输出'}`,
+    })
+  },
+
+  '/llm-talk-api/set-language': async (req, res, cfg) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { ok: false, message: 'bad json' })
+    const lang = value.language === 'en' ? 'en' : 'zh'
+    cfg.language = lang
+    const configPath = join(__dirname_pkg, '..', 'config.json')
+    try {
+      const fileConfig = JSON.parse(await readFile(configPath, 'utf8'))
+      fileConfig.language = lang
+      await writeFile(configPath, JSON.stringify(fileConfig, null, 2), 'utf8')
+    } catch { /* 写不进去也不拦，内存里已经改了 */ }
+    json(res, 200, { ok: true, language: lang })
+  },
+
+  '/llm-talk-api/get-language': async (_req, res, cfg) => {
+    json(res, 200, { ok: true, language: cfg.language || 'zh' })
+  },
+
+  '/llm-talk-api/state': async (_req, res, _cfg, voice) => {
+    const running = !!(voice.child && !voice.child.killed)
+    json(res, 200, { ok: true, running, sessionId: running ? voice.sessionId : null })
+  },
+
+  '/llm-talk-api/toggle-voice': async (req, res, cfg, voice, notifyHome, serverPort) => {
+    const { ok, value } = await parseJsonBody(req)
+    if (!ok) return json(res, 400, { ok: false, message: 'bad json' })
+
+    const running = !!(voice.child && !voice.child.killed)
+    if (value.active) {
+      const sessionId = value.sessionId
+      if (!sessionId) return json(res, 400, { ok: false, message: '激活语音模式需要 sessionId' })
+      if (running && voice.sessionId && voice.sessionId !== sessionId) {
+        return json(res, 409, { ok: false, message: `语音模式已在会话 ${voice.sessionId} 运行`, sessionId: voice.sessionId })
+      }
+      activeSessions.set(sessionId, true)
+      if (!running) startVoiceChild(voice, sessionId, cfg, serverPort)
+      json(res, 200, { ok: true, active: true, reused: running, sessionId })
+    } else {
+      if (running) {
+        const { child, sessionId } = voice
+        voice.child = null
+        voice.sessionId = null
+        if (sessionId) activeSessions.delete(sessionId)
+        try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }) }
+        catch { child.kill() }
+        notifyHome('[llm-talk] 语音模式结束了。', sessionId, 'say')
+      }
+      json(res, 200, { ok: true, active: false })
+    }
+  },
+}
+
+// ════════════════════════════════════════════════════════════
+// 桥投递（模块级，cfg 作参数传入）
+// ════════════════════════════════════════════════════════════
+
+const notifyHome = async (cfg, text, sessionId, action = 'say') => {
+  try {
+    const info = JSON.parse(await readFile(cfg.bridgeFile, 'utf8'))
+    const body = { action, ...(text != null && { text }), ...(sessionId && { sessionId }) }
+    const res = await fetch(info.origin + info.sayPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-dsh-world-token': info.token },
+      body: JSON.stringify(body),
+    })
+    const respBody = await res.json().catch(() => ({}))
+    console.log(`[llm-talk] 会话唤醒投递(${sessionId || 'home'}): ${res.status} action=${action} ${JSON.stringify(respBody)}`)
+  } catch (e) {
+    console.error(`[llm-talk] 唤醒会话失败: ${e.message}`)
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 语音子进程启动
+// ════════════════════════════════════════════════════════════
+
+const startVoiceChild = (voice, sessionId, cfg, serverPort) => {
+  voice.sessionId = sessionId
+  const child = spawn(cfg.pythonPath, [join(__dirname_pkg, 'voice_loop.py')], {
+    env: {
+      ...process.env,
+      LT_BRIDGE_FILE: cfg.bridgeFile,
+      LT_EXIT_COMMAND: cfg.exitCommand,
+      LT_LANGUAGE: cfg.language,
+      LT_SESSION_ID: sessionId,
+      LT_FILTER_URL: `http://127.0.0.1:${serverPort}/voice/filter`,
+      HF_HOME: join(__dirname_pkg, '..', '.cache'),
+    },
+    stdio: 'inherit',
+  })
+  voice.child = child
+  child.on('error', (err) => {
+    if (voice.child !== child) return
+    console.error(`[llm-talk] 启动 voice_loop.py 失败: ${err.message}`)
+    if (voice.sessionId) activeSessions.delete(voice.sessionId)
+    voice.child = null
+    voice.sessionId = null
+  })
+  child.on('exit', (code) => {
+    if (voice.child !== child) return
+    const boundSession = voice.sessionId
+    console.log(`[llm-talk] voice_loop.py 退出，code=${code}`)
+    if (boundSession) activeSessions.delete(boundSession)
+    voice.child = null
+    voice.sessionId = null
+    notifyHome(cfg, '[llm-talk] 语音模式结束了。', boundSession, 'say')
+  })
+}
+
+// ════════════════════════════════════════════════════════════
+// 主入口
+// ════════════════════════════════════════════════════════════
+
+export async function apply(ctx, config) {
+  const cfg = normalizeConfig({ ...await loadConfig(), ...config })
+  const voice = { child: null, sessionId: null }
+  const speakQueue = createSpeakQueue()
+
+  // 代理服务器
+  const server = createServer(async (req, res) => {
+    const key = `${req.method} ${req.url}`
+    const handler = proxyRoutes[key]
+    if (!handler) return json(res, 404, { error: 'not found' })
+    try {
+      await handler(ctx, req, res, cfg)
+    } catch (e) {
+      json(res, 500, { ok: false, error: e.message })
+    }
   })
 
-  // 随机端口，起来后 execute 里读实际端口（12-23 修：await 到端口真正 bind，startVoiceChild 才能安全读 port）
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 
   // 注册工具 llm_talk
   ctx.tools.register({
-    name: TOOL_NAME,
-    description: TOOL_DESCRIPTION,
-    parameters: {
-      type: 'object',
-      properties: {},
-      required: [],
-    },
+    name: 'llm_talk',
+    description: '启动连续语音模式：收音→VAD→STT→发桥去家会话（家会话用 speak_generation 回复用户）。一 call 就进语音模式，直到说"停"才退。',
+    parameters: { type: 'object', properties: {}, required: [] },
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
-        properties: {
-          ok: { type: 'string' },
-          message: { type: 'string' },
-        },
+        properties: { ok: { type: 'string' }, message: { type: 'string' } },
       },
       render: (_args, value) => [
         { type: 'text', text: value.ok === 'true' ? value.message : '启动失败：' + (value.message || '') },
       ],
     },
     async execute(params, context) {
-      // 12-23 假会话修复：拿不到 sessionId 直接报错，不用 'voice-mode' 占位
       const sessionId = context?.session?.id
-      if (!sessionId) {
-        return { ok: 'false', message: '无法启动语音模式：拿不到当前会话 id' }
-      }
+      if (!sessionId) return { ok: 'false', message: '无法启动语音模式：拿不到当前会话 id' }
       const running = voice.child && !voice.child.killed
       if (running && voice.sessionId && voice.sessionId !== sessionId) {
-        // 12-23 语音环单例：已在别的会话跑，不起第二份、也不杀现有进程
         return { ok: 'false', message: `语音模式已在会话 ${voice.sessionId} 运行，请先停掉再在当前会话启动` }
       }
-      // 当前会话限定：标记这个会话开了语音模式（抄 ZG2017 设计）
       activeSessions.set(sessionId, true)
-      // 12-23 单一 voice 记录：已有活 child 就复用（幂等），没有才新起并绑定会话
-      if (!running) {
-        startVoiceChild(sessionId)
-      }
+      if (!running) startVoiceChild(voice, sessionId, cfg, server.address().port)
       return {
         ok: 'true',
         message: running
@@ -560,209 +704,75 @@ export async function apply(ctx, config) {
     },
   })
 
-  // ── Host HTTP 路由：设置页按钮调（照 dsh-better-sidebar 的 ctx.webServer.register 写法） ──
-  // 路由前缀 /llm-talk-api/，Client 用 fetch 调 /llm-talk-api/setup 或 /llm-talk-api/check-env
+  // 注册工具 llm_talk_speak
+  ctx.tools.register({
+    name: 'llm_talk_speak',
+    description: '把文本合成语音并播放（edge-tts 晓伊音色，零外部服务依赖）。支持 emotion 情绪参数影响语速音高。当需要让助手说话、念一段话、或给语音提醒时用。文本要短而自然；长内容拆成多次调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要说话的文字' },
+        emotion: {
+          type: 'string',
+          description: '情绪/语气：neutral（默认）/ happy / excited / sad',
+          enum: ['neutral', 'happy', 'excited', 'sad'],
+        },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+        required: ['ok'],
+      },
+      render: (_args, value) => [
+        { type: 'text', text: value.ok ? '合成成功' : '合成失败：' + (value.message || '') },
+      ],
+    },
+    async execute({ text, emotion }) {
+      const norm = String(text ?? '').trim()
+      if (!norm) return { ok: false, message: '文本为空' }
+      if (speakQueue.isPending(norm)) return { ok: true, message: '同一句话已在队列中，跳过' }
+      const em = EMOTION_MAP[emotion] ?? EMOTION_MAP.neutral
+      speakQueue.enqueue({ norm, text: norm, rate: em.rate, pitch: em.pitch })
+      return { ok: true, message: '已排队播放' }
+    },
+  })
+
+  // 设置页路由
   ctx.effect(() => ctx.webServer.register({
     auth: 'anonymous',
     kind: 'prefix',
     path: '/llm-talk-api',
     handler: async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://dsh.internal')
-      const pathname = url.pathname
-      if (pathname === '/llm-talk-api/check-env') {
-        // 四个环境逐项检查，已装的列 installed，缺的列 missing
-        const installed = []
-        const missing = []
-        const venvPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe')
-        if (existsSync(venvPath)) installed.push('Python 虚拟环境（.venv）')
-        else missing.push('Python 虚拟环境（.venv）')
-        const speechExe = cfg.speechExe || join(process.env.LOCALAPPDATA || '', 'Programs', 'speech.cpp', 'current', 'speech.exe')
-        if (existsSync(speechExe)) installed.push('speech.cpp ASR 服务')
-        else missing.push('speech.cpp ASR 服务')
-        if (existsSync(cfg.bridgeFile)) installed.push('dsh-world 桥文件（bridge.json）')
-        else missing.push('dsh-world 桥文件（bridge.json）')
-        const pipPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'pip.exe')
-        if (existsSync(pipPath)) installed.push('pip（Python 包管理器）')
-        else missing.push('pip（Python 包管理器）')
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
-          ok: true,
-          installed,
-          missing,
-          message: missing.length === 0 ? '四个环境已齐' : `环境缺少 ${missing.length} 项`,
-        }))
-        return
-      }
-      if (pathname === '/llm-talk-api/setup') {
-        const scriptPath = join(__dirname_pkg, '..', 'scripts', 'setup.ps1')
-        // 测试期间：只检查环境，不真的跑安装（testMode: true 告诉前端这是测试）
-        const missing = []
-        const venvPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'pythonw.exe')
-        if (!existsSync(venvPath)) missing.push('Python 虚拟环境（.venv）')
-        const speechExe = cfg.speechExe || join(process.env.LOCALAPPDATA || '', 'Programs', 'speech.cpp', 'current', 'speech.exe')
-        if (!existsSync(speechExe)) missing.push('speech.cpp ASR 服务')
-        if (!existsSync(cfg.bridgeFile)) missing.push('dsh-world 桥文件（bridge.json）')
-        const pipPath = join(__dirname_pkg, '..', '.venv', 'Scripts', 'pip.exe')
-        if (!existsSync(pipPath)) missing.push('pip（Python 包管理器）')
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
-          ok: true,
-          missing,
-          message: missing.length === 0 ? '环境已就绪，无需安装' : `环境缺少 ${missing.length} 项，点击安装按钮可自动装`,
-          testMode: true,
-        }))
-        return
-      }
-      if (pathname === '/llm-talk-api/set-language') {
-        // 设置语言：写回 config.json，下次起语音环生效
-        let body = ''
-        for await (const chunk of req) body += chunk
-        let parsed
-        try {
-          parsed = JSON.parse(body)
-        } catch {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, message: 'bad json' }))
-          return
-        }
-        const lang = parsed.language === 'en' ? 'en' : 'zh'
-        cfg.language = lang
-        const configPath = join(__dirname_pkg, '..', 'config.json')
-        try {
-          const raw = await readFile(configPath, 'utf8')
-          const fileConfig = JSON.parse(raw)
-          fileConfig.language = lang
-          await writeFile(configPath, JSON.stringify(fileConfig, null, 2), 'utf8')
-        } catch {
-          // config.json 写不进去也不拦，内存里已经改了
-        }
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, language: lang }))
-        return
-      }
-      if (pathname === '/llm-talk-api/get-language') {
-        // 读当前语言：设置页加载时调，决定界面文字用中文还是英文
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, language: cfg.language || 'zh' }))
-        return
-      }
-      if (pathname === '/llm-talk-api/state') {
-        // 12-23 状态查询：客户端轮询这个决定按钮亮不亮，不再自己存一份本地 state
-        // running=语音环活着没，sessionId=绑定会话（按钮只对该会话亮）
-        const running = !!(voice.child && !voice.child.killed)
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
-          ok: true,
-          running,
-          sessionId: running ? voice.sessionId : null,
-        }))
-        return
-      }
-      if (pathname === '/llm-talk-api/toggle-voice') {
-        // 切换语音模式：主动按钮激活（抄 ZG2017 设计，不用工具激活）
-        let body = ''
-        for await (const chunk of req) body += chunk
-        let parsed
-        try {
-          parsed = JSON.parse(body)
-        } catch {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, message: 'bad json' }))
-          return
-        }
-        // 12-23 假会话修复：激活时 sessionId 必传，不用 'voice-mode' 占位
-        const sessionId = parsed.sessionId
-        const running = !!(voice.child && !voice.child.killed)
-        if (parsed.active) {
-          if (!sessionId) {
-            res.writeHead(400, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ ok: false, message: '激活语音模式需要 sessionId' }))
-            return
-          }
-          if (running && voice.sessionId && voice.sessionId !== sessionId) {
-            // 12-23 语音环单例：已在别的会话跑，拒绝（409），不杀现有进程
-            res.writeHead(409, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ ok: false, message: `语音模式已在会话 ${voice.sessionId} 运行`, sessionId: voice.sessionId }))
-            return
-          }
-          activeSessions.set(sessionId, true)
-          if (!running) {
-            startVoiceChild(sessionId)  // 启动 voice_loop.py 并绑定会话
-          }
-          // 已在跑（同会话）：复用，不起第二份
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: true, active: true, reused: running, sessionId }))
-          return
-        }
-        // active:false — 停止语音模式
-        if (running) {
-          const child = voice.child
-          const boundSession = voice.sessionId
-          const pid = child.pid
-          // 12-23 停止先清记录（/state 立刻显示没跑，紧接着换会话启动不会撞 409）
-          voice.child = null
-          voice.sessionId = null
-          if (boundSession) activeSessions.delete(boundSession)
-          try {
-            // 12-23 修：taskkill /T 连子进程树一起杀（否则 speech.exe ASR 子进程残留）
-            spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-          } catch {
-            child.kill()  // taskkill 失败就退回普通 kill
-          }
-          // 12-23 退出通知发去绑定会话（不再一律落回家会话）
-          notifyHome('[llm-talk] 语音模式结束了。', boundSession)
-        }
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, active: false }))
-        return
-      }
-      res.writeHead(404, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: false, message: 'not found' }))
+      const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+      const handler = settingsRoutes[pathname]
+      if (!handler) return json(res, 404, { ok: false, message: 'not found' })
+      await handler(req, res, cfg, voice, (text, sessionId, action) => notifyHome(cfg, text, sessionId, action), server.address().port)
     },
   }), 'llm-talk: settings api route')
 
-  // ── 系统提示词条件注入：只给开了语音模式的会话加语音指令（抄 ZG2017 设计） ──
+  // 系统提示词条件注入
   const sectionDisposer = ctx.systemPrompt.section({
     name: 'voice-mode:instructions',
     order: 150,
     text: (context) => {
-      const sessionId = context.agent?.session?.id
-      if (!sessionId || !activeSessions.get(sessionId)) return ''  // 非语音会话返回空
-      // 人设档案：personaFile 配了路径就读文件内容拼进去（读不到就跳过，不挡语音指令）
-      let persona = ''
-      if (cfg.personaFile && existsSync(cfg.personaFile)) {
-        try {
-          persona = readFileSync(cfg.personaFile, 'utf8').trim()
-        } catch {
-          persona = ''
-        }
-      }
-      // 12-23 语音系统提示词：从 voicePromptFile（voice-prompt.md）读，读不到落回内置短 prompt
-      let base = ''
-      if (cfg.voicePromptFile && existsSync(cfg.voicePromptFile)) {
-        try {
-          base = readFileSync(cfg.voicePromptFile, 'utf8').trim()
-        } catch {
-          base = ''
-        }
-      }
-      if (!base) {
-        base = '你现在在语音对话模式（回复会被朗读，不是显示为文字）。简短口语化回答，不要 markdown 列表/标题/表格/代码块。回复控制在 1-2 短句（约 40-60 中文字或 15-20 英文词）。用用户刚才说话的语言回复。'
-      }
+      const sessionId = context.session?.id
+      if (!sessionId || !activeSessions.get(sessionId)) return ''
+      const persona = readPromptFile(cfg.personaFile, '')
+      const base = readPromptFile(cfg.voicePromptFile, '你现在在语音对话模式（回复会被朗读，不是显示为文字）。简短口语化回答，不要 markdown 列表/标题/表格/代码块。回复控制在 1-2 短句（约 40-60 中文字或 15-20 英文词）。用用户刚才说话的语言回复。')
       return persona ? `${persona}\n\n---\n\n${base}` : base
     },
   })
   ctx.effect(() => sectionDisposer, 'llm-talk: system-prompt section')
 
-  // 返回 cleanup（12-23 修：清理时连语音子进程一起杀，避免孤儿收音进程）
+  // cleanup
   return () => {
     if (voice.child && !voice.child.killed) {
-      const pid = voice.child.pid
-      try {
-        spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-      } catch {
-        voice.child.kill()  // taskkill 失败就退回普通 kill
-      }
+      try { spawn('taskkill', ['/PID', String(voice.child.pid), '/T', '/F'], { stdio: 'ignore' }) }
+      catch { voice.child.kill() }
       voice.child = null
       voice.sessionId = null
     }

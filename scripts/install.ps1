@@ -64,9 +64,9 @@ if ($TestOnly) {
     Write-Host "  测试模式：跳过 Python 环境，只测连通性+装插件" -ForegroundColor Cyan
 }
 
-# ── 1. Python 环境 ──
+# ── 1. Python + Node.js 环境 ──
 if (-not $TestOnly) {
-    Write-Host "`n[1/4] Python 环境" -ForegroundColor Yellow
+    Write-Host "`n[1/4] Python + Node.js 环境" -ForegroundColor Yellow
     $py = Get-Command python -ErrorAction SilentlyContinue
     if (-not $py) {
         $warn += "没找到 python，先装 Python 3.9+（https://www.python.org/downloads/），装完重跑这个脚本"
@@ -78,14 +78,28 @@ if (-not $TestOnly) {
             & $py.Source -m venv $venv
         }
         $venvPy = Join-Path $venv "Scripts\python.exe"
-        Write-Host "  安装依赖（numpy / sounddevice / httpx / pynput）..."
+        Write-Host "  安装 Python 依赖（numpy / sounddevice / httpx / pynput / edge-tts）..."
         & $venvPy -m pip install --upgrade pip --quiet
         & $venvPy -m pip install -r (Join-Path $root "requirements.txt") --quiet
         $ok += "Python 环境 + 依赖装好"
     }
+    # Node.js 依赖（ws，edge-tts 用）
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) {
+        $warn += "没找到 node，先装 Node.js 22+（https://nodejs.org/），装完重跑这个脚本"
+    } else {
+        Write-Host "  安装 Node.js 依赖（ws）..."
+        Push-Location $root
+        try {
+            npm install --silent
+        } finally {
+            Pop-Location
+        }
+        $ok += "Node.js 依赖装好"
+    }
 } else {
-    Write-Host "`n[1/4] Python 环境（测试模式跳过）" -ForegroundColor Yellow
-    $ok += "Python 环境跳过（测试模式）"
+    Write-Host "`n[1/4] Python + Node.js 环境（测试模式跳过）" -ForegroundColor Yellow
+    $ok += "环境跳过（测试模式）"
 }
 
 # ── 2. speech.cpp ASR 检测 ──
@@ -122,7 +136,6 @@ if (Test-Path $speechDefault) {
 
 # ── 3. dsh-world 桥检测 ──
 Write-Host "`n[3/4] dsh-world 桥" -ForegroundColor Yellow
-<<<<<<< HEAD
 # 桥文件路径：先读 config.json 的 bridgeFile，留空才用默认（用户在设置里改）
 $configFile = Join-Path $root "config.json"
 $bridgeDefault = ""
@@ -136,9 +149,6 @@ if (-not $bridgeDefault) {
     # 留空 = 默认路径，用户可在 config.json 的 bridgeFile 里改成自己的家地址
     $bridgeDefault = Join-Path (Join-Path $env:USERPROFILE ".dsh") "worlds\default\bridge.json"
 }
-=======
-$bridgeDefault = Join-Path (Join-Path $env:USERPROFILE ".dsh") "worlds\default\bridge.json"
->>>>>>> master
 if (Test-Path $bridgeDefault) {
     $ok += "bridge.json 已就位（$bridgeDefault）"
 } else {
