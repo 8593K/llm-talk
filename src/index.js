@@ -768,8 +768,8 @@ export async function apply(ctx, config) {
   })
   ctx.effect(() => sectionDisposer, 'llm-talk: system-prompt section')
 
-  // cleanup
-  return () => {
+  // cleanup 函数：杀语音进程树 + 关服务器
+  const cleanup = () => {
     if (voice.child && !voice.child.killed) {
       try { spawn('taskkill', ['/PID', String(voice.child.pid), '/T', '/F'], { stdio: 'ignore' }) }
       catch { voice.child.kill() }
@@ -778,4 +778,12 @@ export async function apply(ctx, config) {
     }
     server.close()
   }
+
+  // 进程退出钩子：确保 DSH 关闭时语音进程一起杀掉
+  process.on('exit', cleanup)
+  process.on('SIGINT', cleanup)
+  process.on('SIGTERM', cleanup)
+  process.on('SIGHUP', cleanup)
+
+  return cleanup
 }
