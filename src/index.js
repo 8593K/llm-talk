@@ -255,19 +255,19 @@ const candidatePorts = () =>
     }),
   )].filter(Boolean)
 
-// 桌宠气泡
+// 桌宠气泡：POST 到 dsh-pet 的独立气泡 HTTP 服务（端口 7341，无验证）
 const bubblePet = async (text, rate) => {
   const duration = Math.min(30000, Math.round((2000 + text.length * 200) / (1 + parseFloat(rate) / 100 || 0)))
-  await Promise.allSettled(
-    candidatePorts().map((port) =>
-      fetch(`http://127.0.0.1:${port}/dsh-pet-7340/broadcast?pet=main&surface=desktop`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text, duration }),
-        signal: AbortSignal.timeout(3000),
-      }).then((res) => res.json().catch(() => null)),
-    ),
-  )
+  try {
+    await fetch('http://127.0.0.1:7341/bubble', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, duration }),
+      signal: AbortSignal.timeout(3000),
+    })
+  } catch {
+    // 气泡失败不影响语音播放
+  }
 }
 
 // edge-tts 合成
